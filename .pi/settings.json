@@ -1,0 +1,11 @@
+{
+  "extensions": [
+    "./extensions/orchestrator.ts",
+    "./extensions/human-bridge.ts",
+    "./extensions/evolution.ts"
+  ],
+  "packages": [
+    "npm:pi-resilient-retry",
+    "npm:pi-web-search"
+  ]
+}

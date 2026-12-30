@@ -1,0 +1,12 @@
+{
+  "appId": "cli_xxxxxxxxxxxxxxxx",
+  "appSecret": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+  "verificationToken": "your-verification-token",
+  "encryptKey": "",
+  "webhookPort": 8788,
+  "webhookPath": "/feishu/events",
+  "cardCallbackPath": "/feishu/card-action",
+  "allowedChatIds": [],
+  "allowedOpenIds": [],
+  "apiBaseUrl": "https://open.feishu.cn/open-apis"
+}

@@ -1,0 +1,10 @@
+node_modules/
+**/.pi/npm/
+dist/
+*.tsbuildinfo
+runtime/
+.DS_Store
+.env
+.env.local
+config/feishu.local.json
+config/autodev.local.json

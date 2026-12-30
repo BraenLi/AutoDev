@@ -1,0 +1,71 @@
+{
+  "version": "2.0",
+  "piCommand": "pi",
+  "repoMode": "same-repo",
+  "productRoot": "product",
+  "baseBranch": "main",
+  "cellDirs": {
+    "pm": "PM",
+    "dev": "Dev",
+    "qa": "QA"
+  },
+  "cellEvolutionSubdirs": {
+    "pm": [".pi/skills", "memory", "proposals"],
+    "dev": [".pi/skills", "memory", "proposals"],
+    "qa": [".pi/skills", "memory", "suites", "proposals"]
+  },
+  "immutableCellSubpaths": [
+    ".pi/AGENTS.md",
+    ".pi/settings.json",
+    ".pi/extensions",
+    ".pi/npm"
+  ],
+  "protectedControlPlanePaths": [
+    ".pi",
+    "core",
+    "config",
+    "docs",
+    "package.json",
+    "tsconfig.json"
+  ],
+  "runtimeDir": "runtime",
+  "releaseGate": "human_approval",
+  "maxReworkRounds": 3,
+  "maxContractGateRetries": 2,
+  "purificationThresholds": {
+    "maxMemoryFiles": 20,
+    "maxMemoryBytes": 65536
+  },
+  "models": {
+    "leader": "",
+    "pm": "",
+    "dev": "",
+    "qa": ""
+  },
+  "budgets": {
+    "pm": {
+      "maxDurationSec": 600,
+      "maxTurns": 30,
+      "maxToolCalls": 80
+    },
+    "dev": {
+      "maxDurationSec": 1800,
+      "maxTurns": 60,
+      "maxToolCalls": 200
+    },
+    "qa": {
+      "maxDurationSec": 1200,
+      "maxTurns": 40,
+      "maxToolCalls": 150
+    }
+  },
+  "channels": {
+    "cli": {
+      "enabled": true
+    },
+    "feishu": {
+      "enabled": false,
+      "configPath": "config/feishu.local.json"
+    }
+  }
+}

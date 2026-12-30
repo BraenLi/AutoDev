@@ -1,0 +1,6 @@
+{
+  "packages": [
+    "npm:@bacnh85/pi-review",
+    "npm:pi-resilient-retry"
+  ]
+}

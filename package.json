@@ -1,0 +1,29 @@
+{
+  "name": "autodev",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Multi-agent autonomous R&D system powered by Pi CLI with root-level autonomous agent cells and layered isolation",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "workspaces": [
+    "core/*"
+  ],
+  "bin": {
+    "autodev": "./core/channels/src/cli/index.ts"
+  },
+  "scripts": {
+    "autodev": "node ./core/channels/src/cli/index.ts",
+    "cli": "node ./core/channels/src/cli/index.ts cli",
+    "daemon": "node ./core/channels/src/cli/index.ts daemon start",
+    "attach": "node ./core/channels/src/cli/index.ts attach",
+    "plugins:install": "bash ./scripts/install-plugins.sh",
+    "test": "node --test core/*/test/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}
