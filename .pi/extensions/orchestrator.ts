@@ -1,6 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
-import { loadAutoDevConfig, type TaskState, type WorkerRole } from "../../core/contracts/src/index.ts";
+import {
+  loadAutoDevConfig,
+  type DispatchMode,
+  type TaskState,
+  type WorkerQuestionRecord,
+  type WorkerRole,
+} from "../../core/contracts/src/index.ts";
 import { TaskStore, WorkerManager, WorktreeManager } from "../../core/harness/src/index.ts";
 
 interface PiToolDef {
@@ -30,6 +36,20 @@ function createRuntime() {
   const worktrees = new WorktreeManager(repoRoot, config.runtimeDir);
   const workers = new WorkerManager(repoRoot, config, store, worktrees);
   return { repoRoot, config, store, worktrees, workers };
+}
+
+async function callHub(endpoint: string, body: unknown): Promise<Record<string, unknown> | null> {
+  const baseUrl = process.env.AUTODEV_HUB_INTERNAL_URL;
+  if (!baseUrl) return null;
+  const res = await fetch(`${baseUrl.replace(/\/+$/, "")}${endpoint}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    throw new Error(`Hub bridge error (${res.status}): ${await res.text()}`);
+  }
+  return (await res.json()) as Record<string, unknown>;
 }
 
 function jsonText(data: unknown) {
@@ -117,7 +137,7 @@ export default function orchestratorExtension(pi: PiExtensionAPI): void {
   pi.registerTool({
     name: "get_task_snapshot",
     label: "Get Task Snapshot",
-    description: "Inspect a task manifest, remaining rework budget, available artifact filenames, and recent ledger events.",
+    description: "Inspect a task manifest, remaining rework budget, available artifact filenames, pending questions, and recent ledger events.",
     parameters: {
       type: "object",
       properties: {
@@ -133,7 +153,7 @@ export default function orchestratorExtension(pi: PiExtensionAPI): void {
   pi.registerTool({
     name: "list_tasks",
     label: "List AutoDev Tasks",
-    description: "List all tasks tracked by AutoDev along with their current state and rework round.",
+    description: "List all tasks tracked by AutoDev along with active background workers.",
     parameters: {
       type: "object",
       properties: {},
@@ -147,7 +167,11 @@ export default function orchestratorExtension(pi: PiExtensionAPI): void {
         latestCommitSha: t.latestCommitSha,
         updatedAt: t.updatedAt,
       }));
-      return jsonText({ tasks, activeWorkers: runtime.workers.listActiveRuns() });
+      const hubWorkers = await callHub("/internal/worker/inspect", {});
+      return jsonText({
+        tasks,
+        activeWorkers: hubWorkers ? hubWorkers.workers : runtime.workers.listActiveWorkers(),
+      });
     },
   });
 
@@ -155,7 +179,7 @@ export default function orchestratorExtension(pi: PiExtensionAPI): void {
     name: "dispatch_worker",
     label: "Dispatch R&D Pi Worker",
     description:
-      "Spawn an isolated Pi CLI worker from its root cell (PM/, Dev/, QA/) with layered path-guard and automated Output Contract Gate validation.",
+      "Spawn an isolated Pi CLI worker from its root cell (PM/, Dev/, QA/). Defaults to non-blocking async mode under LeaderHub (returns runId immediately and wakes Leader upon completion).",
     parameters: {
       type: "object",
       properties: {
@@ -163,6 +187,11 @@ export default function orchestratorExtension(pi: PiExtensionAPI): void {
         role: { type: "string", enum: ["pm", "dev", "qa"], description: "Worker role to invoke" },
         objective: { type: "string", description: "Concise objective for this run" },
         instructions: { type: "string", description: "Detailed instructions and constraints" },
+        mode: {
+          type: "string",
+          enum: ["async", "sync"],
+          description: "async returns runId immediately and wakes Leader when finished; sync waits inline",
+        },
         inputArtifactPaths: {
           type: "array",
           items: { type: "string" },
@@ -177,29 +206,76 @@ export default function orchestratorExtension(pi: PiExtensionAPI): void {
           enum: ["new", "resume"],
           description: "Whether to start a fresh session or resume persistent task session",
         },
+        resumeSessionDir: {
+          type: "string",
+          description: "Exact session directory to resume after a worker was suspended_for_human",
+        },
+        injectedAnswer: {
+          type: "string",
+          description: "Human or Leader answer injected when resuming a suspended worker",
+        },
       },
       required: ["taskId", "role", "objective", "instructions"],
     },
     async execute(_id, params) {
-      const result = await runtime.workers.dispatch({
+      const payload = {
         taskId: String(params.taskId),
         role: params.role as WorkerRole,
         objective: String(params.objective),
         instructions: String(params.instructions),
+        mode: params.mode as DispatchMode | undefined,
         inputArtifactPaths: Array.isArray(params.inputArtifactPaths)
           ? params.inputArtifactPaths.map(String)
           : undefined,
         commitSha: params.commitSha ? String(params.commitSha) : undefined,
         sessionMode: params.sessionMode as "new" | "resume" | undefined,
+        resumeSessionDir: params.resumeSessionDir ? String(params.resumeSessionDir) : undefined,
+        injectedAnswer: params.injectedAnswer ? String(params.injectedAnswer) : undefined,
+      };
+
+      const hubReply = await callHub("/internal/worker/dispatch", {
+        ...payload,
+        mode: payload.mode ?? "async",
       });
-      return jsonText(result);
+      if (hubReply) return jsonText(hubReply);
+
+      if (payload.mode === "async") {
+        return jsonText(runtime.workers.dispatchAsync(payload));
+      }
+      return jsonText(await runtime.workers.dispatch(payload));
+    },
+  });
+
+  pi.registerTool({
+    name: "inspect_worker",
+    label: "Inspect Live Worker Progress",
+    description:
+      "Check real-time progress (turns, toolCalls, elapsedMs, lastToolName, preview) of a running or recently finished background worker.",
+    parameters: {
+      type: "object",
+      properties: {
+        runId: {
+          type: "string",
+          description: "Optional worker run ID; omit to list all currently running workers",
+        },
+      },
+    },
+    async execute(_id, params) {
+      const runId = params.runId ? String(params.runId) : undefined;
+      const hubReply = await callHub("/internal/worker/inspect", { runId });
+      if (hubReply) return jsonText(hubReply);
+      return jsonText(
+        runId
+          ? { ok: true, snapshot: runtime.workers.inspectWorker(runId) }
+          : { ok: true, workers: runtime.workers.listActiveWorkers() },
+      );
     },
   });
 
   pi.registerTool({
     name: "steer_worker",
     label: "Steer Running Worker",
-    description: "Send a real-time RPC steer instruction to a currently running worker agent.",
+    description: "Send a real-time RPC steer instruction to a currently running background worker.",
     parameters: {
       type: "object",
       properties: {
@@ -209,9 +285,11 @@ export default function orchestratorExtension(pi: PiExtensionAPI): void {
       required: ["runId", "instruction"],
     },
     async execute(_id, params) {
-      return jsonText(
-        await runtime.workers.steerWorker(String(params.runId), String(params.instruction)),
-      );
+      const runId = String(params.runId);
+      const instruction = String(params.instruction);
+      const hubReply = await callHub("/internal/worker/steer", { runId, instruction });
+      if (hubReply) return jsonText(hubReply);
+      return jsonText(await runtime.workers.steerWorker(runId, instruction));
     },
   });
 
@@ -228,9 +306,115 @@ export default function orchestratorExtension(pi: PiExtensionAPI): void {
       required: ["runId", "reason"],
     },
     async execute(_id, params) {
-      return jsonText(
-        await runtime.workers.abortWorker(String(params.runId), String(params.reason)),
+      const runId = String(params.runId);
+      const reason = String(params.reason);
+      const hubReply = await callHub("/internal/worker/abort", { runId, reason });
+      if (hubReply) return jsonText(hubReply);
+      return jsonText(await runtime.workers.abortWorker(runId, reason));
+    },
+  });
+
+  pi.registerTool({
+    name: "list_worker_questions",
+    label: "List Worker Questions",
+    description: "List questions asked by PM, Dev, or QA workers via ask_leader.",
+    parameters: {
+      type: "object",
+      properties: {
+        taskId: { type: "string", description: "Optional task ID filter" },
+        status: {
+          type: "string",
+          enum: ["pending", "answered", "escalated", "resolved"],
+          description: "Optional status filter",
+        },
+      },
+    },
+    async execute(_id, params) {
+      const taskId = params.taskId ? String(params.taskId) : undefined;
+      const status = params.status as WorkerQuestionRecord["status"] | undefined;
+      const hubReply = await callHub("/internal/question/list", { taskId, status });
+      if (hubReply) return jsonText(hubReply);
+      return jsonText({ ok: true, questions: runtime.store.listWorkerQuestions(taskId, status) });
+    },
+  });
+
+  pi.registerTool({
+    name: "answer_worker_question",
+    label: "Answer Worker Question (Fast Path)",
+    description:
+      "Answer a worker's technical/normative question directly. If the worker is still waiting on the fast-path, it receives your answer immediately in-place.",
+    parameters: {
+      type: "object",
+      properties: {
+        questionId: { type: "string", description: "Question ID (e.g. Q-xxxxxx)" },
+        answer: { type: "string", description: "Clear authoritative answer for the worker" },
+      },
+      required: ["questionId", "answer"],
+    },
+    async execute(_id, params) {
+      const questionId = String(params.questionId);
+      const answer = String(params.answer);
+      const hubReply = await callHub("/internal/question/answer", { questionId, answer });
+      if (hubReply) return jsonText(hubReply);
+
+      const found = runtime.store.findWorkerQuestionById(questionId);
+      if (!found) return jsonText({ ok: false, error: `Question not found: ${questionId}` });
+      const updated = runtime.store.updateWorkerQuestion(found.taskId, found.id, (q) => {
+        q.status = "answered";
+        q.answer = answer;
+        q.answeredBy = "leader";
+        q.answeredAt = new Date().toISOString();
+      });
+      return jsonText({ ok: true, record: updated, deliveredViaFastPath: false });
+    },
+  });
+
+  pi.registerTool({
+    name: "escalate_question_to_human",
+    label: "Escalate Worker Question to Human",
+    description:
+      "Escalate a worker's blocking business question to the human via Feishu interactive card + CLI, and cleanly suspend the waiting worker so its session is preserved until the human replies.",
+    parameters: {
+      type: "object",
+      properties: {
+        questionId: { type: "string", description: "Worker question ID (e.g. Q-xxxxxx)" },
+        questionOverride: {
+          type: "string",
+          description: "Optional clearer phrasing of the question for the human",
+        },
+        optionsOverride: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional refined button options for the human",
+        },
+      },
+      required: ["questionId"],
+    },
+    async execute(_id, params) {
+      const questionId = String(params.questionId);
+      const hubReply = await callHub("/internal/question/escalate", {
+        questionId,
+        questionOverride: params.questionOverride ? String(params.questionOverride) : undefined,
+        optionsOverride: Array.isArray(params.optionsOverride)
+          ? params.optionsOverride.map(String)
+          : undefined,
+      });
+      if (hubReply) return jsonText(hubReply);
+
+      const found = runtime.store.findWorkerQuestionById(questionId);
+      if (!found) return jsonText({ ok: false, error: `Question not found: ${questionId}` });
+      const decision = runtime.store.createDecision(
+        found.taskId,
+        params.questionOverride ? String(params.questionOverride) : found.question,
+        Array.isArray(params.optionsOverride) ? params.optionsOverride.map(String) : found.options,
+        found.contextRefs,
+        found.id,
       );
+      runtime.store.updateWorkerQuestion(found.taskId, found.id, (q) => {
+        q.status = "escalated";
+        q.escalatedDecisionId = decision.id;
+      });
+      return jsonText({ ok: true, decision, suspendedLiveWorker: false });
     },
   });
 

@@ -101,3 +101,17 @@ flowchart TD
 | **Dev** | `Dev/.pi/settings.json` | `npm:pi-lsp`、`npm:pi-resilient-retry` | LSP 精准符号跳转与实时类型诊断提升商用代码准确率 + 编码容错 |
 | **QA** | `QA/.pi/settings.json` | `npm:@bacnh85/pi-review`、`npm:pi-resilient-retry` | 专为只读隔离代码审计设计（契合 QA 红线）+ 回归验收容错 |
 
+## 6. 异步编排、分层 Session 生命周期与双向问答总线
+
+1. **非阻塞异步派单 + 事件唤醒**：
+   - `LeaderHub` 托管权威 `WorkerManager`；`dispatch_worker(mode="async")` 立即返回 `runId`，Leader 退回零 Token 消耗的 `IDLE` 状态，随时可响应人类查进度（`inspect_worker`）、实时纠偏（`steer_worker`）或并发接新任务。
+   - 后台 Worker 完工并通过 `ContractGate` 后，`LeaderHub` 自动通过 `prompt` / `follow_up` 唤醒 Leader 继续推进状态机。
+2. **分层 Session 轮转策略**：
+   - **Leader**：长驻会话，在轮次触顶（`leaderSession.maxTurnsBeforeRollover`）或手动 `/rotate` 时执行优雅交接轮转（从 `TaskStore` 生成结构化状态快照注入新会话，后台 Worker 全程不中断）。
+   - **Dev**：第 1 轮返工自动 `resume` 复用代码上下文；连续返工 `>= 2` 轮自动冷启 `new`（Fixation Reset 打破思维定式）。
+   - **QA**：每次验收始终 `new` 冷启动，保证独立客观。
+3. **双轨双向问答总线（`worker-comm.ts` + `QuestionBus` + `DecisionBus`）**：
+   - 子 Agent 遇到阻塞问题调用外置 `ask_leader`：技术/规范问题由 Leader 通过 `answer_worker_question` 走快轨（Fast Path）原地答复；涉及核心业务需问人类时，Leader 调用 `escalate_question_to_human` 优雅挂起子 Agent（保留 `--session-dir` 并跳过 ContractGate），同时向飞书与 CLI 发出非阻塞审批卡片。
+   - 人类可通过**飞书按钮回调**、**飞书原话题自由文本回复**或 **CLI `/decide <DEC-id> <序号|文本>`** 裁决；`LeaderHub` 自动唤醒 Leader 并附带 `resumeSessionDir` 与 `injectedAnswer` 恢复原 Worker 会话续跑，且待决审批支持守护进程重启后从磁盘自动恢复。
+
+

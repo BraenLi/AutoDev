@@ -44,11 +44,16 @@ export type HubClientCommand =
   | { id?: string; type: "resolve_decision"; resolution: DecisionResolution }
   | { id?: string; type: "abort_leader" }
   | { id?: string; type: "get_status" }
-  | { id?: string; type: "list_decisions" };
+  | { id?: string; type: "list_decisions" }
+  | { id?: string; type: "list_workers" }
+  | { id?: string; type: "list_questions" }
+  | { id?: string; type: "rotate_leader_session"; reason?: string };
 
 export type HubServerEvent =
   | { id?: string; type: "ack"; ok: boolean; data?: unknown; error?: string }
   | { type: "leader_event"; event: Record<string, unknown> }
   | { type: "outbound"; message: OutboundMessage }
   | { type: "decision_resolved"; resolution: DecisionResolution }
+  | { type: "worker_finished"; result: Record<string, unknown> }
+  | { type: "worker_question"; question: Record<string, unknown> }
   | { type: "hub_notice"; level: "info" | "warn" | "error"; message: string };

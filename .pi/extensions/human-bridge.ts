@@ -103,7 +103,7 @@ export default function humanBridgeExtension(pi: PiExtensionAPI): void {
     name: "request_human_decision",
     label: "Request Human Decision",
     description:
-      "Escalate a blocking ambiguity, rework breaker, or release gate approval to the human via Feishu interactive card and CLI, and wait for their selection.",
+      "Send an interactive decision request to the human via Feishu card + CLI. Defaults to non-blocking async mode under LeaderHub so Leader stays responsive to other tasks until the human replies via button or free-text thread message.",
     parameters: {
       type: "object",
       properties: {
@@ -119,6 +119,14 @@ export default function humanBridgeExtension(pi: PiExtensionAPI): void {
           items: { type: "string" },
           description: "Optional artifact paths providing supporting context",
         },
+        parentQuestionId: {
+          type: "string",
+          description: "Optional worker question ID (Q-xxx) if escalating from a worker",
+        },
+        blocking: {
+          type: "boolean",
+          description: "If false (default under Hub), returns immediately and wakes Leader when human replies",
+        },
       },
       required: ["taskId", "question", "options"],
     },
@@ -127,30 +135,31 @@ export default function humanBridgeExtension(pi: PiExtensionAPI): void {
       const question = String(params.question);
       const options = Array.isArray(params.options) ? params.options.map(String) : ["Approve", "Reject"];
       const contextRefs = Array.isArray(params.contextRefs) ? params.contextRefs.map(String) : [];
+      const parentQuestionId = params.parentQuestionId ? String(params.parentQuestionId) : undefined;
+      const blocking = params.blocking === true;
 
       const manifest = store.getTask(taskId);
-      const record = store.createDecision(taskId, question, options, contextRefs);
+      const record = store.createDecision(taskId, question, options, contextRefs, parentQuestionId);
 
-      const hubRes = await postToHubBridge("/internal/decision", {
-        decision: record,
-        outbound: {
-          kind: "decision_request",
-          taskId,
-          targetChannel: manifest.source.channel,
-          chatId: manifest.source.chatId,
-          threadId: manifest.source.threadId,
-          title: `需要人工决策: ${manifest.title}`,
-          body: question,
-          decisionId: record.id,
-          options: options.map((opt, idx) => ({
-            label: opt,
-            value: opt,
-            style: idx === 0 ? "primary" : "default",
-          })),
-          metadata: { contextRefs },
-        } satisfies OutboundMessage,
-      });
+      const outbound: OutboundMessage = {
+        kind: "decision_request",
+        taskId,
+        targetChannel: manifest.source.channel,
+        chatId: manifest.source.chatId,
+        threadId: manifest.source.threadId,
+        title: `需要人工决策: ${manifest.title}`,
+        body: `${question}\n\n*(可点击按钮确认，或直接在本话题回复自由文本)*`,
+        decisionId: record.id,
+        options: options.map((opt, idx) => ({
+          label: opt,
+          value: opt,
+          style: idx === 0 ? "primary" : "default",
+        })),
+        metadata: { contextRefs, parentQuestionId },
+      };
 
+      const endpoint = blocking ? "/internal/decision" : "/internal/decision-async";
+      const hubRes = await postToHubBridge(endpoint, { decision: record, outbound });
       if (hubRes) {
         return {
           content: [{ type: "text", text: JSON.stringify(hubRes, null, 2) }],
@@ -175,10 +184,10 @@ export default function humanBridgeExtension(pi: PiExtensionAPI): void {
             type: "text",
             text: JSON.stringify(
               {
-                status: "pending",
+                status: "awaiting_human",
                 decisionId: record.id,
                 message:
-                  "Decision recorded as pending. Present the question and options directly to the human and await their reply.",
+                  "Decision recorded as pending. Present the question and options directly to the human and yield until they reply.",
                 record,
               },
               null,

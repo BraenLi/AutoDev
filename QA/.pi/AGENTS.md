@@ -21,3 +21,7 @@
 1. `test-plan.md`：独立对照 `PRD.md` + `acceptance-criteria.json` 设计的正向/负向/边界测试矩阵。
 2. `acceptance-report.json`：覆盖全部 `AC-xxx`，核对精确 `tested_commit_sha`，给出 `PASS` / `CONDITIONAL_PASS` / `FAIL` 结论。
 3. `defects.json`：`verdict === "FAIL"` 时必须含至少 1 条结构化缺陷（清晰区分 `code_bug` / `spec_gap` / `env_issue` / `security` 与 `P0~P3`）。
+
+## 盘中提问机制 (`ask_leader`)
+
+- 若遇到验收标准冲突或测试环境缺失等阻塞问题，调用 `ask_leader` 确认；若返回 `suspended_for_human`，保存阶段记录并优雅结束本轮，等待人类裁决后自动恢复。

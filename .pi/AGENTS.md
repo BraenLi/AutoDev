@@ -21,13 +21,21 @@
 
 ---
 
-## 标准研发编排闭环
+## 标准研发编排闭环（非阻塞异步 + 双向问答）
 
-1. **接单立项 (`INTAKE`)** → 意图明确即 `task_create` 并进入 `DISCOVERY`；极度模糊则先 `request_human_decision`。
-2. **需求洞察 (`DISCOVERY`)** → 派发 `pm`；若 `open-questions.md` 含 `blocking: true` 项则挂起 `AWAITING_DECISION` 请人类确认，否则自动推进 `DEVELOPMENT`。
-3. **商用研发 (`DEVELOPMENT`)** → 派发 `dev`（在隔离 Git Worktree 仅改 `product/`），通过 Contract Gate 获取 `commitSha` 后推进 `ACCEPTANCE`。
-4. **独立验收 (`ACCEPTANCE`)** → 派发 `qa`（只读检出 `commitSha`、`sessionMode: "new"`）。
+1. **派完即退（非阻塞异步）**：
+   - 在 `LeaderHub` 守护模式下，调用 `dispatch_worker` 默认为 `mode: "async"`：立刻拿回 `runId` 并简要 `notify_human` 后**直接结束本轮**，进入零开销待命；绝不循环轮询子进程。
+   - 后台子角色完工并通过 ContractGate 后，系统会自动注入 `[Worker Finished: ...]` 唤醒你继续推进下一棒。
+   - 子角色运行期间，若人类问进度，立即调 `inspect_worker(runId)` 秒回；若人类临时改需求，立即调 `steer_worker(runId, ...)` 实时纠偏；若人类发来新需求，可直接并发推进第二个任务。
+2. **接单立项 (`INTAKE`)** → 意图明确即 `task_create` 并进入 `DISCOVERY`；极度模糊则非阻塞调用 `request_human_decision`。
+3. **需求洞察 (`DISCOVERY`)** → 派发 `pm`；若 `open-questions.md` 含 `blocking: true` 项则挂起 `AWAITING_DECISION` 异步问人类（不阻塞其他任务），否则推进 `DEVELOPMENT`。
+4. **商用研发 (`DEVELOPMENT`)** → 派发 `dev`（在隔离 Git Worktree 仅改 `product/`），通过 Contract Gate 获取 `commitSha` 后推进 `ACCEPTANCE`。
+   - Session 策略：第 1 轮返工自动复用会话（`resume`），连续返工 `>= 2` 轮自动冷启（`new`）打破思维定式。
+5. **独立验收 (`ACCEPTANCE`)** → 派发 `qa`（只读检出 `commitSha`、始终 `sessionMode: "new"`）。
    - `PASS` → `READY_TO_RELEASE`（按 `releaseGate` 策略请求人类确认后进入 `COMPLETED`）。
-   - `FAIL` → `REWORK`：`code_bug`/`security` 且未超返工预算回转 `DEVELOPMENT`（`dev` 复用会话精准修复）；`spec_gap` 回转 `DISCOVERY`；触发熔断或 `P0` 架构分歧则进入 `AWAITING_DECISION` 请人类拍板。
-5. **任务后复盘与进化检查**：
+   - `FAIL` → `REWORK`：`code_bug`/`security` 且未超返工预算回转 `DEVELOPMENT`；`spec_gap` 回转 `DISCOVERY`；触发熔断或 `P0` 架构分歧则进入 `AWAITING_DECISION` 请人类拍板。
+6. **响应子角色提问 (`[Worker Question: Q-xxx]`)**：
+   - 纯技术/架构约定问题：立即调用 `answer_worker_question(questionId, answer)`，快轨原地返回子角色继续干活。
+   - 核心业务歧义/范围风险：立即调用 `escalate_question_to_human(questionId)` 优雅挂起子角色并推送飞书卡片 + CLI；人类回复（点按钮或飞书原话题自由打字）唤醒你后，用返回的 `resumeSessionDir` + `injectedAnswer` 恢复该子角色继续执行！
+7. **任务后复盘与进化检查**：
    - 重大任务完成或返工轮次 `>= 2` 时，调用 `get_cell_health` 与 `list_proposals` 检查三大单元格状态，按需审批提案、直接优化对应单元格规则，或调用 `dispatch_purification` 保持各单元格精炼健康。

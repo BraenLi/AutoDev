@@ -9,6 +9,9 @@ import {
   type LedgerEvent,
   type TaskManifest,
   type TaskState,
+  type WorkerQuestionCategory,
+  type WorkerQuestionRecord,
+  type WorkerRole,
 } from "../../contracts/src/index.ts";
 
 export interface CreateTaskInput {
@@ -18,6 +21,19 @@ export interface CreateTaskInput {
   maxReworkRounds?: number;
   source?: ChannelSource;
   taskId?: string;
+}
+
+export interface CreateWorkerQuestionInput {
+  taskId: string;
+  runId: string;
+  role: WorkerRole;
+  question: string;
+  category: WorkerQuestionCategory;
+  blocking: boolean;
+  options?: string[];
+  recommended?: string;
+  contextRefs?: string[];
+  resumeSessionDir?: string;
 }
 
 export class TaskStore {
@@ -48,6 +64,12 @@ export class TaskStore {
     return path.join(this.getTaskDir(taskId), "work-orders");
   }
 
+  getQuestionsDir(taskId: string): string {
+    const dir = path.join(this.getTaskDir(taskId), "questions");
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
   private getManifestPath(taskId: string): string {
     return path.join(this.getTaskDir(taskId), "manifest.json");
   }
@@ -57,7 +79,9 @@ export class TaskStore {
   }
 
   private getDecisionsDir(taskId: string): string {
-    return path.join(this.getTaskDir(taskId), "decisions");
+    const dir = path.join(this.getTaskDir(taskId), "decisions");
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
   }
 
   private generateTaskId(): string {
@@ -71,7 +95,6 @@ export class TaskStore {
 
   createTask(input: CreateTaskInput): TaskManifest {
     const taskId = input.taskId ?? this.generateTaskId();
-    const taskDir = this.getTaskDir(taskId);
     if (fs.existsSync(this.getManifestPath(taskId))) {
       throw new Error(`Task ${taskId} already exists`);
     }
@@ -87,6 +110,7 @@ export class TaskStore {
       this.getLogsDir(taskId),
       this.getWorkOrdersDir(taskId),
       this.getDecisionsDir(taskId),
+      this.getQuestionsDir(taskId),
     ];
     for (const dir of dirs) {
       fs.mkdirSync(dir, { recursive: true });
@@ -224,6 +248,7 @@ export class TaskStore {
     question: string,
     options: string[],
     contextRefs: string[] = [],
+    parentQuestionId?: string,
   ): DecisionRecord {
     const id = `DEC-${crypto.randomBytes(3).toString("hex")}`;
     const record: DecisionRecord = {
@@ -232,6 +257,7 @@ export class TaskStore {
       question,
       options,
       contextRefs,
+      ...(parentQuestionId ? { parentQuestionId } : {}),
       status: "pending",
       requestedAt: new Date().toISOString(),
     };
@@ -245,8 +271,35 @@ export class TaskStore {
       decisionId: id,
       question,
       options,
+      parentQuestionId,
     });
     return record;
+  }
+
+  getDecision(taskId: string, decisionId: string): DecisionRecord {
+    const filePath = path.join(this.getDecisionsDir(taskId), `${decisionId}.json`);
+    if (!fs.existsSync(filePath)) {
+      throw new Error(`Decision not found: ${decisionId} (task ${taskId})`);
+    }
+    return JSON.parse(fs.readFileSync(filePath, "utf8")) as DecisionRecord;
+  }
+
+  listAllPendingDecisions(): DecisionRecord[] {
+    const results: DecisionRecord[] = [];
+    for (const task of this.listTasks()) {
+      const dir = path.join(this.getTaskDir(task.taskId), "decisions");
+      if (!fs.existsSync(dir)) continue;
+      for (const file of fs.readdirSync(dir)) {
+        if (!file.endsWith(".json")) continue;
+        try {
+          const rec = JSON.parse(fs.readFileSync(path.join(dir, file), "utf8")) as DecisionRecord;
+          if (rec.status === "pending") results.push(rec);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return results.sort((a, b) => a.requestedAt.localeCompare(b.requestedAt));
   }
 
   resolveDecision(
@@ -285,6 +338,89 @@ export class TaskStore {
     return record;
   }
 
+  createWorkerQuestion(input: CreateWorkerQuestionInput): WorkerQuestionRecord {
+    const id = `Q-${crypto.randomBytes(3).toString("hex")}`;
+    const record: WorkerQuestionRecord = {
+      id,
+      taskId: input.taskId,
+      runId: input.runId,
+      role: input.role,
+      question: input.question,
+      category: input.category,
+      blocking: input.blocking,
+      options: input.options ?? [],
+      recommended: input.recommended,
+      contextRefs: input.contextRefs ?? [],
+      resumeSessionDir: input.resumeSessionDir,
+      status: "pending",
+      createdAt: new Date().toISOString(),
+    };
+    const filePath = path.join(this.getQuestionsDir(input.taskId), `${id}.json`);
+    fs.writeFileSync(filePath, JSON.stringify(record, null, 2) + "\n", "utf8");
+    this.appendLedger(input.taskId, input.role, "worker_question_asked", {
+      questionId: id,
+      runId: input.runId,
+      category: input.category,
+      blocking: input.blocking,
+      question: input.question,
+    });
+    return record;
+  }
+
+  getWorkerQuestion(taskId: string, questionId: string): WorkerQuestionRecord {
+    const filePath = path.join(this.getQuestionsDir(taskId), `${questionId}.json`);
+    if (!fs.existsSync(filePath)) {
+      throw new Error(`Worker question not found: ${questionId} (task ${taskId})`);
+    }
+    return JSON.parse(fs.readFileSync(filePath, "utf8")) as WorkerQuestionRecord;
+  }
+
+  findWorkerQuestionById(questionId: string): WorkerQuestionRecord | null {
+    for (const task of this.listTasks()) {
+      const filePath = path.join(this.getTaskDir(task.taskId), "questions", `${questionId}.json`);
+      if (fs.existsSync(filePath)) {
+        return JSON.parse(fs.readFileSync(filePath, "utf8")) as WorkerQuestionRecord;
+      }
+    }
+    return null;
+  }
+
+  listWorkerQuestions(
+    taskId?: string,
+    status?: WorkerQuestionRecord["status"],
+  ): WorkerQuestionRecord[] {
+    const taskIds = taskId ? [taskId] : this.listTasks().map((t) => t.taskId);
+    const results: WorkerQuestionRecord[] = [];
+    for (const tid of taskIds) {
+      const dir = path.join(this.getTaskDir(tid), "questions");
+      if (!fs.existsSync(dir)) continue;
+      for (const file of fs.readdirSync(dir)) {
+        if (!file.endsWith(".json")) continue;
+        try {
+          const rec = JSON.parse(
+            fs.readFileSync(path.join(dir, file), "utf8"),
+          ) as WorkerQuestionRecord;
+          if (!status || rec.status === status) results.push(rec);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return results.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
+
+  updateWorkerQuestion(
+    taskId: string,
+    questionId: string,
+    updater: (record: WorkerQuestionRecord) => void,
+  ): WorkerQuestionRecord {
+    const record = this.getWorkerQuestion(taskId, questionId);
+    updater(record);
+    const filePath = path.join(this.getQuestionsDir(taskId), `${questionId}.json`);
+    fs.writeFileSync(filePath, JSON.stringify(record, null, 2) + "\n", "utf8");
+    return record;
+  }
+
   getTaskSnapshot(taskId: string): Record<string, unknown> {
     const manifest = this.getTask(taskId);
     const listFiles = (dir: string) =>
@@ -293,6 +429,9 @@ export class TaskStore {
         : [];
 
     const ledger = this.readLedger(taskId);
+    const pendingQuestions = this.listWorkerQuestions(taskId, "pending");
+    const escalatedQuestions = this.listWorkerQuestions(taskId, "escalated");
+
     return {
       manifest,
       reworkBudgetRemaining: Math.max(0, manifest.maxReworkRounds - manifest.reworkRound),
@@ -301,6 +440,8 @@ export class TaskStore {
         dev: listFiles(manifest.artifacts.devDir),
         qa: listFiles(manifest.artifacts.qaDir),
       },
+      pendingQuestions,
+      escalatedQuestions,
       recentEvents: ledger.slice(-10),
     };
   }

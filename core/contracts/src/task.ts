@@ -54,6 +54,7 @@ export interface DecisionRecord {
   question: string;
   options: string[];
   contextRefs: string[];
+  parentQuestionId?: string;
   status: "pending" | "resolved" | "cancelled";
   requestedAt: string;
   resolvedAt?: string;
@@ -61,6 +62,32 @@ export interface DecisionRecord {
   resolvedChannel?: "cli" | "feishu";
   selectedOption?: string;
   comment?: string;
+}
+
+export type WorkerQuestionCategory =
+  | "business_ambiguity"
+  | "technical_tradeoff"
+  | "scope_change"
+  | "blocked_env";
+
+export interface WorkerQuestionRecord {
+  id: string;
+  taskId: string;
+  runId: string;
+  role: "pm" | "dev" | "qa";
+  question: string;
+  category: WorkerQuestionCategory;
+  blocking: boolean;
+  options: string[];
+  recommended?: string;
+  contextRefs: string[];
+  resumeSessionDir?: string;
+  status: "pending" | "answered" | "escalated" | "resolved";
+  createdAt: string;
+  answeredAt?: string;
+  answeredBy?: "leader" | "human";
+  answer?: string;
+  escalatedDecisionId?: string;
 }
 
 export interface TaskManifest {
@@ -96,10 +123,15 @@ export interface LedgerEvent {
     | "worker_dispatched"
     | "worker_steered"
     | "worker_completed"
+    | "worker_suspended"
     | "worker_aborted"
+    | "worker_question_asked"
+    | "worker_question_answered"
+    | "worker_question_escalated"
     | "contract_gate_retry"
     | "decision_requested"
     | "decision_resolved"
-    | "human_notified";
+    | "human_notified"
+    | "leader_session_rotated";
   payload: Record<string, unknown>;
 }

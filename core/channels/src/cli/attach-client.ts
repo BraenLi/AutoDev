@@ -19,7 +19,7 @@ export function attachToLeaderHub(socketPath: string): Promise<void> {
     socket.on("connect", () => {
       console.log(`[AutoDev] Connected to Leader Hub (${socketPath})`);
       console.log(
-        "Commands: /status | /decisions | /decide <DEC-id> <option> | /steer <msg> | /abort | /quit",
+        "Commands: /status | /workers | /questions | /decisions | /decide <DEC-id> <option|index> | /steer <msg> | /rotate | /abort | /quit",
       );
       process.stdout.write("\nautodev> ");
     });
@@ -62,8 +62,14 @@ export function attachToLeaderHub(socketPath: string): Promise<void> {
 
       if (line === "/status") {
         sendCmd({ id: crypto.randomUUID(), type: "get_status" });
+      } else if (line === "/workers") {
+        sendCmd({ id: crypto.randomUUID(), type: "list_workers" });
+      } else if (line === "/questions") {
+        sendCmd({ id: crypto.randomUUID(), type: "list_questions" });
       } else if (line === "/decisions") {
         sendCmd({ id: crypto.randomUUID(), type: "list_decisions" });
+      } else if (line === "/rotate") {
+        sendCmd({ id: crypto.randomUUID(), type: "rotate_leader_session", reason: "cli_manual" });
       } else if (line === "/abort") {
         sendCmd({ id: crypto.randomUUID(), type: "abort_leader" });
       } else if (line.startsWith("/steer ")) {
@@ -83,7 +89,7 @@ export function attachToLeaderHub(socketPath: string): Promise<void> {
         const rest = line.slice("/decide ".length).trim();
         const firstSpace = rest.indexOf(" ");
         if (firstSpace === -1) {
-          console.log("Usage: /decide <decisionId> <selectedOption>");
+          console.log("Usage: /decide <decisionId> <selectedOption|1-based-index>");
         } else {
           const decisionId = rest.slice(0, firstSpace).trim();
           const selectedOption = rest.slice(firstSpace + 1).trim();
@@ -143,7 +149,7 @@ function renderServerEvent(frame: HubServerEvent): void {
     if (msg.decisionId && msg.options) {
       console.log(`Decision ID: ${msg.decisionId}`);
       msg.options.forEach((opt, i) => console.log(`  ${i + 1}. ${opt.label}`));
-      console.log(`Resolve with: /decide ${msg.decisionId} <option>`);
+      console.log(`Resolve with: /decide ${msg.decisionId} <1..${msg.options.length} | text>`);
     }
     console.log("=====================================================");
     return;
@@ -152,6 +158,22 @@ function renderServerEvent(frame: HubServerEvent): void {
   if (frame.type === "decision_resolved") {
     console.log(
       `\n[Decision Resolved] ${frame.resolution.decisionId} -> "${frame.resolution.selectedOption}" (by ${frame.resolution.resolvedBy} via ${frame.resolution.channel})`,
+    );
+    return;
+  }
+
+  if (frame.type === "worker_question") {
+    const q = frame.question;
+    console.log(
+      `\n[Worker Question] ${String(q.id)} (${String(q.role).toUpperCase()} / ${String(q.taskId)}): ${String(q.question)}`,
+    );
+    return;
+  }
+
+  if (frame.type === "worker_finished") {
+    const r = frame.result;
+    console.log(
+      `\n[Worker Finished] ${String(r.runId)} (${String(r.role).toUpperCase()} / ${String(r.taskId)}) stopReason=${String(r.stopReason)} summary=${String(r.summary)}`,
     );
     return;
   }

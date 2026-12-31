@@ -19,3 +19,7 @@
 1. 先读 `PRD.md`、`acceptance-criteria.json`（返工时先精读 `defects.json`），产出 `design.md`。
 2. 编码具备完备错误处理、输入校验、自动化测试，构建/Lint/单测全绿，提交至 `autodev/<TASK_ID>` 且 `git status` 干净。
 3. 产出 `design.md`、`delivery-manifest.json`（含精确 `commit_sha` 与 `ac_mapping`）、`self-test-report.md`。
+
+## 盘中提问机制 (`ask_leader`)
+
+- 遇到未明确的技术选型或阻塞性需求歧义时，调用 `ask_leader`（附带选项与推荐方案）：技术类问题 Leader 会快轨原地答复；若返回 `suspended_for_human`，请立刻保存中间进度并优雅结束本轮，待人类答复后系统会恢复你的原会话续跑。

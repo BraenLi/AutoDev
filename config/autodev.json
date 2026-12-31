@@ -36,6 +36,14 @@
     "maxMemoryFiles": 20,
     "maxMemoryBytes": 65536
   },
+  "workerComm": {
+    "fastPathTimeoutSec": 45,
+    "maxQuestionsPerRun": 5
+  },
+  "leaderSession": {
+    "maxTurnsBeforeRollover": 80,
+    "maxCompletedTasksBeforeRollover": 5
+  },
   "models": {
     "leader": "",
     "pm": "",

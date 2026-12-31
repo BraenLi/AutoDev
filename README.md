@@ -21,7 +21,8 @@ AutoDev/
 - **路径即角色**：每个研发角色拥有独立一级目录及 `.pi/` 载体，支持 `cd PM && pi` / `cd Dev && pi` / `cd QA && pi` 单点调试。
 - **可控自净化与自进化**：各子 Agent 可自主维护自身 `.pi/skills/`、`memory/`、`proposals/`（及 `QA/suites/`）；自身宪章 `.pi/AGENTS.md` 与底座 `core/` 受外置 `path-guard` 锁死，仅可经提案由 Leader 审批修订或由 Leader 直接优化。
 - **同仓防作弊隔离**：Dev 在独立 `autodev/<TASK_ID>` Worktree 中仅写 `product/`；QA 在独立只读 Worktree 检出精确 `commit_sha` 验收，严禁改动源码。
-- **CLI + 飞书单权威协同**：`Leader Hub` 托管唯一 Leader Pi RPC 会话，CLI 与飞书共享同一任务态与交互审批卡片。
+- **CLI + 飞书单权威协同**：`Leader Hub` 托管唯一 Leader Pi RPC 会话，CLI 与飞书共享同一任务态与交互审批卡片（同时支持飞书按钮回调与原话题自由文本裁决）。
+- **非阻塞异步编排与双向问答**：支持异步派单（`dispatch_worker`）、实时进度查询（`inspect_worker`）、盘中 `steer` 纠偏、子 Agent `ask_leader` 快慢双轨问答（技术问题原地秒答 / 业务问题优雅挂起等人类回复后恢复原 Session 续跑），以及 Leader 会话优雅轮转（`/rotate`）与崩溃自愈。
 
 ## 各角色已安装的必需 Pi 插件（极简配置）
 

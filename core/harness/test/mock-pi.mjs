@@ -4,14 +4,16 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 
-// Realistic mock of `pi --mode rpc` used for deterministic harness, evolution & hub tests.
+// Realistic mock of `pi --mode rpc` used for deterministic harness, evolution, async & hub tests.
 const role = process.env.AUTODEV_ROLE ?? "leader";
 const mode = process.env.AUTODEV_MODE ?? "task";
 const cellDir = process.env.AUTODEV_CELL_DIR;
 const taskId = process.env.AUTODEV_TASK_ID ?? "TASK-MOCK";
+const runId = process.env.AUTODEV_RUN_ID ?? "run-mock";
 const workOrderPath = process.env.AUTODEV_WORK_ORDER_PATH;
 
 const rl = readline.createInterface({ input: process.stdin });
+let steeredMessages = [];
 
 function emit(obj) {
   process.stdout.write(JSON.stringify(obj) + "\n");
@@ -22,7 +24,6 @@ function handlePm(workOrder, isFollowUp) {
   fs.mkdirSync(outDir, { recursive: true });
 
   if (!isFollowUp) {
-    // First pass intentionally omits task-dag.json to test Harness Contract Gate auto-follow_up!
     fs.writeFileSync(path.join(outDir, "PRD.md"), "# Calculator PRD\nSupport add(a,b).\n", "utf8");
     fs.writeFileSync(path.join(outDir, "open-questions.md"), "No blocking open questions.\n", "utf8");
     fs.writeFileSync(
@@ -47,7 +48,6 @@ function handlePm(workOrder, isFollowUp) {
       "utf8",
     );
   } else {
-    // Follow-up repairs the missing contract file
     fs.writeFileSync(
       path.join(outDir, "task-dag.json"),
       JSON.stringify(
@@ -67,13 +67,37 @@ function handleDev(workOrder) {
   const outDir = workOrder.expectedOutputDir;
   fs.mkdirSync(outDir, { recursive: true });
   const cwd = process.cwd();
+
+  // Simulate clean suspension when Dev escalates a question to human (before resume with injectedAnswer)
+  if (workOrder.objective.includes("SUSPEND_FOR_HUMAN") && !workOrder.injectedAnswer) {
+    const markerPath = path.join(path.dirname(workOrderPath), `${runId}.suspended.json`);
+    fs.writeFileSync(
+      markerPath,
+      JSON.stringify(
+        {
+          questionId: "Q-mock-suspend",
+          reason: "Escalated to human for export limit clarification",
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    return;
+  }
+
   const baseSha = execFileSync("git", ["rev-parse", "main"], { cwd, encoding: "utf8" }).trim();
 
-  // Round 0 intentionally introduces a bug; Rework round >= 1 fixes it!
+  const note = workOrder.injectedAnswer
+    ? `// human_answer: ${workOrder.injectedAnswer}\n`
+    : steeredMessages.length > 0
+      ? `// steered: ${steeredMessages.join(" | ")}\n`
+      : "";
+
   const code =
-    workOrder.reworkRound === 0
-      ? "export function add(a, b) { return a - b; }\n"
-      : "export function add(a, b) { return a + b; }\n";
+    workOrder.reworkRound === 0 && !workOrder.injectedAnswer && steeredMessages.length === 0
+      ? `${note}export function add(a, b) { return a - b; }\n`
+      : `${note}export function add(a, b) { return a + b; }\n`;
 
   const productDir = path.join(cwd, "product");
   fs.mkdirSync(productDir, { recursive: true });
@@ -185,14 +209,23 @@ rl.on("line", (line) => {
     return;
   }
 
-  if (cmd.type === "prompt" || cmd.type === "follow_up" || cmd.type === "steer") {
+  if (cmd.type === "steer") {
+    steeredMessages.push(cmd.message);
+    emit({ id: cmd.id, type: "response", success: true });
+    emit({
+      type: "message_update",
+      assistantMessageEvent: { type: "text_delta", delta: `Steered: ${cmd.message}` },
+    });
+    return;
+  }
+
+  if (cmd.type === "prompt" || cmd.type === "follow_up") {
     emit({ id: cmd.id, type: "response", success: true });
     emit({ type: "agent_start" });
     emit({ type: "turn_start" });
     emit({ type: "tool_execution_start", toolName: "write" });
 
     if (mode === "purify" && cellDir) {
-      // Simulate self-purification: condense multiple memory notes into a single concise digest
       const memDir = path.join(cellDir, "memory");
       if (fs.existsSync(memDir)) {
         for (const f of fs.readdirSync(memDir)) {
@@ -200,18 +233,35 @@ rl.on("line", (line) => {
         }
         fs.writeFileSync(path.join(memDir, "digest.md"), "# Purified Digest\nConcise lessons.\n", "utf8");
       }
-    } else if (workOrderPath && fs.existsSync(workOrderPath)) {
-      const workOrder = JSON.parse(fs.readFileSync(workOrderPath, "utf8"));
-      if (role === "pm") handlePm(workOrder, cmd.type === "follow_up");
-      if (role === "dev") handleDev(workOrder);
-      if (role === "qa") handleQa(workOrder);
-    } else {
-      emit({
-        type: "message_update",
-        assistantMessageEvent: { type: "text_delta", delta: `Leader ack (${cmd.type}): ${cmd.message}` },
-      });
+      emit({ type: "agent_end", status: "completed" });
+      return;
     }
 
+    if (workOrderPath && fs.existsSync(workOrderPath)) {
+      const workOrder = JSON.parse(fs.readFileSync(workOrderPath, "utf8"));
+      const isSlow = workOrder.objective.includes("ASYNC_SLOW");
+      const finish = () => {
+        if (role === "pm") handlePm(workOrder, cmd.type === "follow_up");
+        if (role === "dev") handleDev(workOrder);
+        if (role === "qa") handleQa(workOrder);
+        emit({ type: "agent_end", status: "completed" });
+      };
+      if (isSlow) {
+        emit({
+          type: "message_update",
+          assistantMessageEvent: { type: "text_delta", delta: "Working asynchronously..." },
+        });
+        setTimeout(finish, 350);
+      } else {
+        finish();
+      }
+      return;
+    }
+
+    emit({
+      type: "message_update",
+      assistantMessageEvent: { type: "text_delta", delta: `Leader ack (${cmd.type}): ${cmd.message}` },
+    });
     emit({ type: "agent_end", status: "completed" });
   }
 });

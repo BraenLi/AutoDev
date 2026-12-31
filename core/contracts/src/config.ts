@@ -29,6 +29,16 @@ export interface PurificationThresholds {
   maxMemoryBytes: number;
 }
 
+export interface WorkerCommConfig {
+  fastPathTimeoutSec: number;
+  maxQuestionsPerRun: number;
+}
+
+export interface LeaderSessionConfig {
+  maxTurnsBeforeRollover: number;
+  maxCompletedTasksBeforeRollover: number;
+}
+
 export interface AutoDevConfig {
   version: string;
   piCommand: string;
@@ -44,6 +54,8 @@ export interface AutoDevConfig {
   maxReworkRounds: number;
   maxContractGateRetries: number;
   purificationThresholds: PurificationThresholds;
+  workerComm: WorkerCommConfig;
+  leaderSession: LeaderSessionConfig;
   models: Record<AgentRole, string>;
   budgets: Record<WorkerRole, BudgetConfig>;
   channels: {
@@ -85,6 +97,14 @@ export const DEFAULT_AUTODEV_CONFIG: AutoDevConfig = {
     maxMemoryFiles: 20,
     maxMemoryBytes: 65536,
   },
+  workerComm: {
+    fastPathTimeoutSec: 45,
+    maxQuestionsPerRun: 5,
+  },
+  leaderSession: {
+    maxTurnsBeforeRollover: 80,
+    maxCompletedTasksBeforeRollover: 5,
+  },
   models: {
     leader: "",
     pm: "",
@@ -123,6 +143,14 @@ export function loadAutoDevConfig(repoRoot: string): AutoDevConfig {
       purificationThresholds: {
         ...merged.purificationThresholds,
         ...(raw.purificationThresholds ?? {}),
+      },
+      workerComm: {
+        ...merged.workerComm,
+        ...(raw.workerComm ?? {}),
+      },
+      leaderSession: {
+        ...merged.leaderSession,
+        ...(raw.leaderSession ?? {}),
       },
       models: { ...merged.models, ...(raw.models ?? {}) },
       budgets: {

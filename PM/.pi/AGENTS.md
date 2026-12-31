@@ -19,3 +19,7 @@
 2. `acceptance-criteria.json`：含 `task_id`、`version` 与非空 `criteria` 数组（每条含唯一 `id`、`description`、`verification_type`、`expected_behavior`、`priority`）。
 3. `task-dag.json`：含 `task_id` 与非空 `nodes` 数组。
 4. `open-questions.md`：逐项标注 `blocking: true/false` 与推荐方案；无阻塞项则明确写 `No blocking open questions.`。
+
+## 盘中提问机制 (`ask_leader`)
+
+- 若调研途中遇到决定全局方向的阻塞问题，可调用外置 `ask_leader` 工具向 Leader 确认；若返回 `suspended_for_human`，请立刻保存当前草稿并优雅结束本轮，等待人类答复后系统会自动恢复你的会话续跑。
