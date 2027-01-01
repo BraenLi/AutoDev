@@ -48,6 +48,27 @@ export class WorktreeManager {
     return dir;
   }
 
+  resolveCommitSha(ref: string): string {
+    return this.git(["rev-parse", "--verify", `${ref}^{commit}`]);
+  }
+
+  getMergeBase(baseRef: string, headRef: string): string {
+    return this.git(["merge-base", baseRef, headRef]);
+  }
+
+  getCurrentBranch(cwd = this.repoRoot): string {
+    return this.git(["rev-parse", "--abbrev-ref", "HEAD"], cwd);
+  }
+
+  isAncestor(ancestorSha: string, descendantRef: string): boolean {
+    try {
+      this.git(["merge-base", "--is-ancestor", ancestorSha, descendantRef]);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   ensureDevWorktree(taskId: string, baseBranch: string): { path: string; branch: string; baseSha: string } {
     const worktreePath = this.getDevWorktreePath(taskId);
     const branch = `autodev/${taskId}`;
@@ -57,11 +78,24 @@ export class WorktreeManager {
     fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
 
     if (fs.existsSync(path.join(worktreePath, ".git"))) {
-      return { path: worktreePath, branch, baseSha };
+      let stableBaseSha = baseSha;
+      try {
+        stableBaseSha = this.getMergeBase(resolvedBase, this.resolveHeadSha(worktreePath));
+      } catch {
+        // fallback to tip of baseBranch
+      }
+      return { path: worktreePath, branch, baseSha: stableBaseSha };
     }
 
     if (this.refExists(`refs/heads/${branch}`)) {
       this.git(["worktree", "add", worktreePath, branch]);
+      let stableBaseSha = baseSha;
+      try {
+        stableBaseSha = this.getMergeBase(resolvedBase, this.resolveHeadSha(worktreePath));
+      } catch {
+        // fallback
+      }
+      return { path: worktreePath, branch, baseSha: stableBaseSha };
     } else {
       this.git(["worktree", "add", "-b", branch, worktreePath, resolvedBase]);
     }
@@ -105,6 +139,91 @@ export class WorktreeManager {
 
   commitExists(commitSha: string): boolean {
     return this.refExists(`${commitSha}^{commit}`);
+  }
+
+  mergeDevBranch(
+    taskId: string,
+    baseBranch: string,
+    commitSha: string,
+    options?: { cleanupWorktrees?: boolean },
+  ): {
+    ok: boolean;
+    baseBranch: string;
+    commitSha?: string;
+    mergeCommitSha?: string;
+    alreadyMerged?: boolean;
+    error?: string;
+  } {
+    const resolvedBase = this.resolveBranchOrHead(baseBranch);
+    if (!this.commitExists(commitSha)) {
+      return { ok: false, baseBranch: resolvedBase, error: `Commit does not exist: ${commitSha}` };
+    }
+
+    const resolvedCommit = this.resolveCommitSha(commitSha);
+    const devBranchRef = `refs/heads/autodev/${taskId}`;
+    if (this.refExists(devBranchRef) && !this.isAncestor(resolvedCommit, devBranchRef)) {
+      return {
+        ok: false,
+        baseBranch: resolvedBase,
+        error: `Commit ${resolvedCommit.slice(0, 10)} is not on branch autodev/${taskId}`,
+      };
+    }
+
+    const currentBranch = this.getCurrentBranch(this.repoRoot);
+    if (currentBranch !== resolvedBase) {
+      return {
+        ok: false,
+        baseBranch: resolvedBase,
+        error: `Main repo is currently on "${currentBranch}", expected base branch "${resolvedBase}" before merging`,
+      };
+    }
+
+    const trackedStatus = this.git(["status", "--porcelain", "--untracked-files=no"], this.repoRoot);
+    if (trackedStatus) {
+      return {
+        ok: false,
+        baseBranch: resolvedBase,
+        error: `Main repo has uncommitted tracked changes; refuse to merge: ${trackedStatus.split("\n").slice(0, 5).join(", ")}`,
+      };
+    }
+
+    let alreadyMerged = false;
+    let mergeCommitSha: string;
+    if (this.isAncestor(resolvedCommit, "HEAD")) {
+      alreadyMerged = true;
+      mergeCommitSha = this.resolveHeadSha(this.repoRoot);
+    } else {
+      try {
+        this.git(
+          ["merge", "--no-ff", resolvedCommit, "-m", `feat(product): release ${taskId}`],
+          this.repoRoot,
+        );
+        mergeCommitSha = this.resolveHeadSha(this.repoRoot);
+      } catch (err) {
+        try {
+          this.git(["merge", "--abort"], this.repoRoot);
+        } catch {
+          // ignore if no merge in progress
+        }
+        return {
+          ok: false,
+          baseBranch: resolvedBase,
+          error: `Git merge failed for ${taskId}: ${(err as Error).message}`,
+        };
+      }
+    }
+
+    if (options?.cleanupWorktrees !== false) {
+      this.cleanupTaskWorktrees(taskId);
+    }
+
+    return {
+      ok: true,
+      baseBranch: resolvedBase,
+      commitSha: resolvedCommit,
+      mergeCommitSha,
+      alreadyMerged,
+    };
   }
 
   cleanupTaskWorktrees(taskId: string): void {

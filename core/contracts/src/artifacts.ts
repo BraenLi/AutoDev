@@ -87,6 +87,8 @@ export interface DefectListFile {
   defects: DefectTicket[];
 }
 
+const GIT_SHA_RE = /^[0-9a-f]{7,40}$/i;
+
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -95,12 +97,19 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
-export function validateAcceptanceCriteria(input: unknown): ValidationResult<AcceptanceCriteriaFile> {
+export function validateAcceptanceCriteria(
+  input: unknown,
+  expectedTaskId?: string,
+): ValidationResult<AcceptanceCriteriaFile> {
   const errors: string[] = [];
   if (!isObject(input)) {
     return { ok: false, errors: ["Root value must be a JSON object"] };
   }
-  if (!isNonEmptyString(input.task_id)) errors.push("task_id must be a non-empty string");
+  if (!isNonEmptyString(input.task_id)) {
+    errors.push("task_id must be a non-empty string");
+  } else if (expectedTaskId && input.task_id !== expectedTaskId) {
+    errors.push(`task_id (${input.task_id}) does not match expected task (${expectedTaskId})`);
+  }
   if (!isNonEmptyString(input.version)) errors.push("version must be a non-empty string");
   if (!Array.isArray(input.criteria) || input.criteria.length === 0) {
     errors.push("criteria must be a non-empty array");
@@ -139,12 +148,19 @@ export function validateAcceptanceCriteria(input: unknown): ValidationResult<Acc
     : { ok: false, errors };
 }
 
-export function validateTaskDag(input: unknown): ValidationResult<TaskDagFile> {
+export function validateTaskDag(
+  input: unknown,
+  expectedTaskId?: string,
+): ValidationResult<TaskDagFile> {
   const errors: string[] = [];
   if (!isObject(input)) {
     return { ok: false, errors: ["Root value must be a JSON object"] };
   }
-  if (!isNonEmptyString(input.task_id)) errors.push("task_id must be a non-empty string");
+  if (!isNonEmptyString(input.task_id)) {
+    errors.push("task_id must be a non-empty string");
+  } else if (expectedTaskId && input.task_id !== expectedTaskId) {
+    errors.push(`task_id (${input.task_id}) does not match expected task (${expectedTaskId})`);
+  }
   if (!Array.isArray(input.nodes) || input.nodes.length === 0) {
     errors.push("nodes must be a non-empty array");
   } else {
@@ -164,15 +180,24 @@ export function validateTaskDag(input: unknown): ValidationResult<TaskDagFile> {
     : { ok: false, errors };
 }
 
-export function validateDeliveryManifest(input: unknown): ValidationResult<DeliveryManifest> {
+export function validateDeliveryManifest(
+  input: unknown,
+  expectedTaskId?: string,
+): ValidationResult<DeliveryManifest> {
   const errors: string[] = [];
   if (!isObject(input)) {
     return { ok: false, errors: ["Root value must be a JSON object"] };
   }
-  if (!isNonEmptyString(input.task_id)) errors.push("task_id must be a non-empty string");
+  if (!isNonEmptyString(input.task_id)) {
+    errors.push("task_id must be a non-empty string");
+  } else if (expectedTaskId && input.task_id !== expectedTaskId) {
+    errors.push(`task_id (${input.task_id}) does not match expected task (${expectedTaskId})`);
+  }
   if (!isNonEmptyString(input.branch)) errors.push("branch must be a non-empty string");
-  if (!isNonEmptyString(input.base_sha)) errors.push("base_sha must be a non-empty string");
-  if (!isNonEmptyString(input.commit_sha) || !/^[0-9a-f]{7,40}$/i.test(input.commit_sha)) {
+  if (!isNonEmptyString(input.base_sha) || !GIT_SHA_RE.test(input.base_sha)) {
+    errors.push("base_sha must be a valid git commit hash (7-40 hex chars)");
+  }
+  if (!isNonEmptyString(input.commit_sha) || !GIT_SHA_RE.test(input.commit_sha)) {
     errors.push("commit_sha must be a valid git commit hash (7-40 hex chars)");
   }
   if (!Array.isArray(input.changed_files) || input.changed_files.length === 0) {
@@ -186,23 +211,36 @@ export function validateDeliveryManifest(input: unknown): ValidationResult<Deliv
     : { ok: false, errors };
 }
 
+export interface ValidateAcceptanceReportOptions {
+  expectedTaskId?: string;
+  mustAcIds?: string[];
+}
+
 export function validateAcceptanceReport(
   input: unknown,
   expectedAcIds?: string[],
+  options?: ValidateAcceptanceReportOptions,
 ): ValidationResult<AcceptanceReport> {
   const errors: string[] = [];
   if (!isObject(input)) {
     return { ok: false, errors: ["Root value must be a JSON object"] };
   }
-  if (!isNonEmptyString(input.task_id)) errors.push("task_id must be a non-empty string");
-  if (!isNonEmptyString(input.tested_commit_sha)) {
-    errors.push("tested_commit_sha must be a non-empty string");
+  if (!isNonEmptyString(input.task_id)) {
+    errors.push("task_id must be a non-empty string");
+  } else if (options?.expectedTaskId && input.task_id !== options.expectedTaskId) {
+    errors.push(
+      `task_id (${input.task_id}) does not match expected task (${options.expectedTaskId})`,
+    );
+  }
+  if (!isNonEmptyString(input.tested_commit_sha) || !GIT_SHA_RE.test(input.tested_commit_sha)) {
+    errors.push("tested_commit_sha must be a valid git commit hash (7-40 hex chars)");
   }
   const validVerdicts = new Set(["PASS", "CONDITIONAL_PASS", "FAIL"]);
   if (!validVerdicts.has(String(input.verdict))) {
     errors.push("verdict must be PASS|CONDITIONAL_PASS|FAIL");
   }
   if (!isNonEmptyString(input.summary)) errors.push("summary must be a non-empty string");
+  const statusByAcId = new Map<string, string>();
   if (!Array.isArray(input.ac_results) || input.ac_results.length === 0) {
     errors.push("ac_results must be a non-empty array");
   } else {
@@ -217,6 +255,7 @@ export function validateAcceptanceReport(
         errors.push(`ac_results[${idx}].ac_id must be non-empty`);
       } else {
         checkedIds.add(item.ac_id);
+        statusByAcId.set(item.ac_id, String(item.status));
       }
       if (!validStatuses.has(String(item.status))) {
         errors.push(`ac_results[${idx}].status must be passed|failed|blocked`);
@@ -245,20 +284,50 @@ export function validateAcceptanceReport(
     if (typeof qm.build_passed !== "boolean") {
       errors.push("quality_metrics.build_passed must be a boolean");
     }
+
+    if (input.verdict === "PASS") {
+      if (qm.build_passed !== true) {
+        errors.push("verdict is PASS but quality_metrics.build_passed is not true");
+      }
+      if (typeof qm.tests_failed === "number" && qm.tests_failed > 0) {
+        errors.push(`verdict is PASS but quality_metrics.tests_failed is ${qm.tests_failed}`);
+      }
+      if (options?.mustAcIds && options.mustAcIds.length > 0) {
+        for (const mustId of options.mustAcIds) {
+          const st = statusByAcId.get(mustId);
+          if (st !== "passed") {
+            errors.push(`verdict is PASS but MUST criterion ${mustId} has status "${st ?? "missing"}"`);
+          }
+        }
+      } else {
+        for (const [acId, st] of statusByAcId.entries()) {
+          if (st === "failed") {
+            errors.push(`verdict is PASS but criterion ${acId} has status "failed"`);
+          }
+        }
+      }
+    }
   }
   return errors.length === 0
     ? { ok: true, data: input as unknown as AcceptanceReport, errors: [] }
     : { ok: false, errors };
 }
 
-export function validateDefectList(input: unknown): ValidationResult<DefectListFile> {
+export function validateDefectList(
+  input: unknown,
+  expectedTaskId?: string,
+): ValidationResult<DefectListFile> {
   const errors: string[] = [];
   if (!isObject(input)) {
     return { ok: false, errors: ["Root value must be a JSON object"] };
   }
-  if (!isNonEmptyString(input.task_id)) errors.push("task_id must be a non-empty string");
-  if (!isNonEmptyString(input.tested_commit_sha)) {
-    errors.push("tested_commit_sha must be a non-empty string");
+  if (!isNonEmptyString(input.task_id)) {
+    errors.push("task_id must be a non-empty string");
+  } else if (expectedTaskId && input.task_id !== expectedTaskId) {
+    errors.push(`task_id (${input.task_id}) does not match expected task (${expectedTaskId})`);
+  }
+  if (!isNonEmptyString(input.tested_commit_sha) || !GIT_SHA_RE.test(input.tested_commit_sha)) {
+    errors.push("tested_commit_sha must be a valid git commit hash (7-40 hex chars)");
   }
   if (!Array.isArray(input.defects)) {
     errors.push("defects must be an array");

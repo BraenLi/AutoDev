@@ -19,10 +19,12 @@ import {
 } from "../../contracts/src/index.ts";
 import {
   PiRpcClient,
+  releaseTaskDelivery,
   TaskStore,
   WorkerManager,
   WorktreeManager,
   type PiRpcEvent,
+  type ReleaseDeliveryRequest,
 } from "../../harness/src/index.ts";
 import { DecisionBus, makeThreadKey } from "./decision-bus.ts";
 import { QuestionBus } from "./question-bus.ts";
@@ -37,6 +39,8 @@ export interface LeaderHubOptions {
   config: AutoDevConfig;
   socketPath?: string;
   internalPort?: number;
+  crashRestartDelayMs?: number;
+  maxCrashRestartsPerMin?: number;
 }
 
 export interface LeaderSessionInfo {
@@ -44,13 +48,19 @@ export interface LeaderSessionInfo {
   sessionDir: string;
   turns: number;
   rotationCount: number;
+  crashRecoveryCount: number;
 }
+
+const MAX_INTERNAL_BODY_BYTES = 2 * 1024 * 1024;
 
 export class LeaderHub extends EventEmitter {
   private repoRoot: string;
   private config: AutoDevConfig;
   private socketPath: string;
   private internalPort: number;
+  private crashRestartDelayMs: number;
+  private maxCrashRestartsPerMin: number;
+  private internalToken: string;
   private store: TaskStore;
   private worktrees: WorktreeManager;
   private workers: WorkerManager;
@@ -64,11 +74,17 @@ export class LeaderHub extends EventEmitter {
   private leaderBusy = false;
   private leaderTurns = 0;
   private rotationCount = 0;
+  private crashRecoveryCount = 0;
+  private completedTasksSinceRollover = 0;
+  private knownCompletedTaskIds = new Set<string>();
   private currentLeaderSessionId = "";
   private currentLeaderSessionDir = "";
   private pendingRolloverReason: string | null = null;
   private internalBaseUrl = "";
+  private rotating = false;
   private stopping = false;
+  private crashTimestamps: number[] = [];
+  private crashRestartTimer: NodeJS.Timeout | null = null;
 
   constructor(options: LeaderHubOptions) {
     super();
@@ -77,11 +93,20 @@ export class LeaderHub extends EventEmitter {
     this.socketPath =
       options.socketPath ?? path.resolve(this.repoRoot, this.config.runtimeDir, "leader.sock");
     this.internalPort = options.internalPort ?? 0;
+    this.crashRestartDelayMs = options.crashRestartDelayMs ?? 200;
+    this.maxCrashRestartsPerMin = options.maxCrashRestartsPerMin ?? 5;
+    this.internalToken = crypto.randomBytes(24).toString("hex");
     this.store = new TaskStore(this.repoRoot, this.config.runtimeDir);
     this.worktrees = new WorktreeManager(this.repoRoot, this.config.runtimeDir);
     this.workers = new WorkerManager(this.repoRoot, this.config, this.store, this.worktrees);
     this.decisions = new DecisionBus(this.store);
     this.questions = new QuestionBus(this.store);
+
+    for (const task of this.store.listTasks()) {
+      if (task.state === "COMPLETED") {
+        this.knownCompletedTaskIds.add(task.taskId);
+      }
+    }
 
     this.workers.on("worker_finished", (result: WorkerRunResult) => {
       if (this.stopping) return;
@@ -95,6 +120,10 @@ export class LeaderHub extends EventEmitter {
 
   getInternalBaseUrl(): string {
     return this.internalBaseUrl;
+  }
+
+  getInternalToken(): string {
+    return this.internalToken;
   }
 
   getWorkerManager(): WorkerManager {
@@ -115,6 +144,7 @@ export class LeaderHub extends EventEmitter {
       sessionDir: this.currentLeaderSessionDir,
       turns: this.leaderTurns,
       rotationCount: this.rotationCount,
+      crashRecoveryCount: this.crashRecoveryCount,
     };
   }
 
@@ -134,7 +164,7 @@ export class LeaderHub extends EventEmitter {
     fs.mkdirSync(path.dirname(this.socketPath), { recursive: true });
     try {
       await this.startInternalBridge();
-      this.workers.setHubInternalUrl(this.internalBaseUrl);
+      this.workers.setHubInternalUrl(this.internalBaseUrl, this.internalToken);
       await this.startSocketServer();
 
       // Crash-safe hydration of pending decisions from disk
@@ -410,17 +440,24 @@ export class LeaderHub extends EventEmitter {
     const previousSessionId = this.currentLeaderSessionId;
     const snapshot = this.buildLeaderHandoffSnapshot(reason);
 
-    if (this.leader) {
-      await this.leader.stop();
-      this.leader = null;
+    this.rotating = true;
+    try {
+      if (this.leader) {
+        await this.leader.stop();
+        this.leader = null;
+      }
+
+      this.rotationCount += 1;
+      this.leaderTurns = 0;
+      this.completedTasksSinceRollover = 0;
+      this.leaderBusy = false;
+      this.pendingRolloverReason = null;
+
+      this.startLeaderAgent(true);
+    } finally {
+      this.rotating = false;
     }
 
-    this.rotationCount += 1;
-    this.leaderTurns = 0;
-    this.leaderBusy = false;
-    this.pendingRolloverReason = null;
-
-    this.startLeaderAgent(true);
     await this.injectSystemEvent(snapshot);
 
     // Record rollover in active task ledgers for auditability
@@ -443,6 +480,87 @@ export class LeaderHub extends EventEmitter {
     return this.getLeaderSessionInfo();
   }
 
+  private checkCompletedTaskRolloverThreshold(): void {
+    const threshold = this.config.leaderSession.maxCompletedTasksBeforeRollover;
+    if (threshold <= 0) return;
+    let newlyCompleted = 0;
+    for (const task of this.store.listTasks()) {
+      if (task.state === "COMPLETED" && !this.knownCompletedTaskIds.has(task.taskId)) {
+        this.knownCompletedTaskIds.add(task.taskId);
+        newlyCompleted += 1;
+      }
+    }
+    if (newlyCompleted > 0) {
+      this.completedTasksSinceRollover += newlyCompleted;
+      if (this.completedTasksSinceRollover >= threshold && !this.pendingRolloverReason) {
+        this.pendingRolloverReason = `maxCompletedTasksBeforeRollover (${threshold}) reached`;
+      }
+    }
+  }
+
+  private scheduleLeaderCrashRecovery(code: number | null, signal: string | null): void {
+    if (this.stopping || this.rotating || this.crashRestartTimer) return;
+
+    const now = Date.now();
+    this.crashTimestamps = this.crashTimestamps.filter((ts) => now - ts < 60_000);
+    if (this.crashTimestamps.length >= this.maxCrashRestartsPerMin) {
+      this.broadcast({
+        type: "hub_notice",
+        level: "error",
+        message: `Leader Pi crashed ${this.crashTimestamps.length} times within 60s; auto-recovery paused to prevent crash loop.`,
+      });
+      return;
+    }
+
+    this.crashTimestamps.push(now);
+    const delayMs = Math.min(
+      this.crashRestartDelayMs * 2 ** (this.crashTimestamps.length - 1),
+      5_000,
+    );
+
+    this.broadcast({
+      type: "hub_notice",
+      level: "warn",
+      message: `Leader Pi exited unexpectedly (code=${String(code)}, signal=${String(signal)}). Auto-recovering in ${delayMs}ms...`,
+    });
+
+    this.crashRestartTimer = setTimeout(() => {
+      this.crashRestartTimer = null;
+      if (this.stopping) return;
+      void this.recoverLeaderAfterCrash(code, signal);
+    }, delayMs);
+  }
+
+  private async recoverLeaderAfterCrash(
+    code: number | null,
+    signal: string | null,
+  ): Promise<void> {
+    const previousSessionId = this.currentLeaderSessionId;
+    const reason = `leader_crash_recovery(code=${String(code)},signal=${String(signal)})`;
+    const snapshot = this.buildLeaderHandoffSnapshot(reason);
+
+    this.rotating = true;
+    try {
+      this.leader = null;
+      this.leaderBusy = false;
+      this.leaderTurns = 0;
+      this.pendingRolloverReason = null;
+      this.crashRecoveryCount += 1;
+      this.startLeaderAgent(true);
+    } finally {
+      this.rotating = false;
+    }
+
+    await this.injectSystemEvent(snapshot);
+
+    this.broadcast({
+      type: "hub_notice",
+      level: "info",
+      message: `Leader Pi auto-recovered (${previousSessionId || "init"} -> ${this.currentLeaderSessionId}). State restored from disk snapshot.`,
+    });
+    this.emit("leader_recovered", this.getLeaderSessionInfo());
+  }
+
   private async handleInternalRequest(
     req: http.IncomingMessage,
     res: http.ServerResponse,
@@ -452,14 +570,40 @@ export class LeaderHub extends EventEmitter {
       return;
     }
 
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) {
-      chunks.push(Buffer.from(chunk));
+    const tokenHeader = req.headers["x-autodev-token"];
+    const providedToken = Array.isArray(tokenHeader) ? tokenHeader[0] : tokenHeader;
+    if (!providedToken || providedToken !== this.internalToken) {
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: false, error: "Unauthorized internal bridge request" }));
+      return;
     }
-    const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as Record<
-      string,
-      unknown
-    >;
+
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    for await (const chunk of req) {
+      const buf = Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > MAX_INTERNAL_BODY_BYTES) {
+        res.writeHead(413, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "Request body too large" }));
+        return;
+      }
+      chunks.push(buf);
+    }
+
+    let body: Record<string, unknown>;
+    try {
+      body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as Record<
+        string,
+        unknown
+      >;
+    } catch {
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: false, error: "Invalid JSON body" }));
+      return;
+    }
+
+    const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
 
     const sendJson = (status: number, payload: unknown) => {
       res.writeHead(status, { "content-type": "application/json" });
@@ -467,33 +611,33 @@ export class LeaderHub extends EventEmitter {
     };
 
     try {
-      if (req.url === "/internal/notify") {
+      if (pathname === "/internal/notify") {
         await this.notifyHuman(body as unknown as OutboundMessage);
         return sendJson(200, { ok: true });
       }
 
-      if (req.url === "/internal/decision") {
+      if (pathname === "/internal/decision") {
         const record = body.decision as DecisionRecord;
         const outbound = body.outbound as OutboundMessage;
         const resolution = await this.requestHumanDecision(record, outbound);
         return sendJson(200, { ok: true, resolution });
       }
 
-      if (req.url === "/internal/decision-async") {
+      if (pathname === "/internal/decision-async") {
         const record = body.decision as DecisionRecord;
         const outbound = body.outbound as OutboundMessage;
         const ack = await this.requestHumanDecisionAsync(record, outbound);
         return sendJson(200, { ok: true, ...ack });
       }
 
-      if (req.url === "/internal/worker-question") {
+      if (pathname === "/internal/worker-question") {
         const record = body.question as WorkerQuestionRecord;
         const fastPathTimeoutMs = Number(body.fastPathTimeoutMs ?? 0);
         const reply = await this.receiveWorkerQuestion(record, fastPathTimeoutMs);
         return sendJson(200, reply);
       }
 
-      if (req.url === "/internal/worker/dispatch") {
+      if (pathname === "/internal/worker/dispatch") {
         const request = body as unknown as DispatchWorkerRequest;
         if (request.mode === "sync") {
           const result = await this.workers.dispatch(request);
@@ -503,7 +647,7 @@ export class LeaderHub extends EventEmitter {
         return sendJson(200, ack);
       }
 
-      if (req.url === "/internal/worker/inspect") {
+      if (pathname === "/internal/worker/inspect") {
         const runId = body.runId ? String(body.runId) : undefined;
         if (runId) {
           return sendJson(200, { ok: true, snapshot: this.workers.inspectWorker(runId) });
@@ -511,23 +655,23 @@ export class LeaderHub extends EventEmitter {
         return sendJson(200, { ok: true, workers: this.workers.listActiveWorkers() });
       }
 
-      if (req.url === "/internal/worker/steer") {
+      if (pathname === "/internal/worker/steer") {
         const out = await this.workers.steerWorker(String(body.runId), String(body.instruction));
         return sendJson(200, out);
       }
 
-      if (req.url === "/internal/worker/abort") {
+      if (pathname === "/internal/worker/abort") {
         const out = await this.workers.abortWorker(String(body.runId), String(body.reason));
         return sendJson(200, out);
       }
 
-      if (req.url === "/internal/question/list") {
+      if (pathname === "/internal/question/list") {
         const taskId = body.taskId ? String(body.taskId) : undefined;
         const status = body.status as WorkerQuestionRecord["status"] | undefined;
         return sendJson(200, { ok: true, questions: this.store.listWorkerQuestions(taskId, status) });
       }
 
-      if (req.url === "/internal/question/answer") {
+      if (pathname === "/internal/question/answer") {
         const out = await this.answerWorkerQuestion(
           String(body.questionId),
           String(body.answer),
@@ -536,7 +680,7 @@ export class LeaderHub extends EventEmitter {
         return sendJson(200, out);
       }
 
-      if (req.url === "/internal/question/escalate") {
+      if (pathname === "/internal/question/escalate") {
         const out = await this.escalateWorkerQuestionToHuman(String(body.questionId), {
           questionOverride: body.questionOverride ? String(body.questionOverride) : undefined,
           optionsOverride: Array.isArray(body.optionsOverride)
@@ -546,7 +690,25 @@ export class LeaderHub extends EventEmitter {
         return sendJson(200, out);
       }
 
-      return sendJson(404, { ok: false, error: `Unknown internal route: ${req.url}` });
+      if (pathname === "/internal/task/release") {
+        const out = releaseTaskDelivery(
+          this.store,
+          this.worktrees,
+          this.config,
+          body as unknown as ReleaseDeliveryRequest,
+        );
+        if (out.ok) {
+          this.checkCompletedTaskRolloverThreshold();
+        }
+        return sendJson(200, out);
+      }
+
+      if (pathname === "/internal/task/cleanup-worktrees") {
+        this.worktrees.cleanupTaskWorktrees(String(body.taskId));
+        return sendJson(200, { ok: true });
+      }
+
+      return sendJson(404, { ok: false, error: `Unknown internal route: ${pathname}` });
     } catch (err) {
       return sendJson(500, { ok: false, error: (err as Error).message });
     }
@@ -623,10 +785,13 @@ export class LeaderHub extends EventEmitter {
         PI_CODING_AGENT_DIR: leaderConfigDir,
         AUTODEV_REPO_ROOT: this.repoRoot,
         AUTODEV_HUB_INTERNAL_URL: this.internalBaseUrl,
+        AUTODEV_HUB_INTERNAL_TOKEN: this.internalToken,
       },
     });
 
-    this.leader.on("event", (event: PiRpcEvent) => {
+    const spawnedLeader = this.leader;
+
+    spawnedLeader.on("event", (event: PiRpcEvent) => {
       if (event.type === "agent_start") this.leaderBusy = true;
       if (event.type === "turn_start") {
         this.leaderTurns += 1;
@@ -636,6 +801,7 @@ export class LeaderHub extends EventEmitter {
       }
       if (event.type === "agent_end") {
         this.leaderBusy = false;
+        this.checkCompletedTaskRolloverThreshold();
         if (this.pendingRolloverReason) {
           const reason = this.pendingRolloverReason;
           this.pendingRolloverReason = null;
@@ -646,20 +812,24 @@ export class LeaderHub extends EventEmitter {
       this.emit("leader_event", event);
     });
 
-    this.leader.on("stderr", (text: string) => {
+    spawnedLeader.on("stderr", (text: string) => {
       this.broadcast({ type: "hub_notice", level: "warn", message: text.trim() });
     });
 
-    this.leader.on("exit", ({ code, signal }: { code: number | null; signal: string | null }) => {
+    spawnedLeader.on("exit", ({ code, signal }: { code: number | null; signal: string | null }) => {
+      if (this.leader !== spawnedLeader) return;
       this.leaderBusy = false;
       this.broadcast({
         type: "hub_notice",
         level: "error",
         message: `Leader Pi process exited (code=${String(code)}, signal=${String(signal)})`,
       });
+      if (!this.stopping && !this.rotating) {
+        this.scheduleLeaderCrashRecovery(code, signal);
+      }
     });
 
-    this.leader.start();
+    spawnedLeader.start();
   }
 
   async submitInboundMessage(
@@ -669,13 +839,13 @@ export class LeaderHub extends EventEmitter {
       return { ok: false, error: "Leader Pi agent is not running" };
     }
 
-    // Free-text resolution: if human replies directly in a Feishu thread with a pending decision, resolve it automatically!
-    const pendingInThread = this.decisions.findPendingDecisionByThread(
-      msg.channel,
-      msg.chatId,
-      msg.threadId,
-    );
-    if (pendingInThread) {
+    // Free-text resolution: if human replies directly in a Feishu thread with a pending decision,
+    // resolve it automatically unless it is a slash command or targets a different task.
+    const trimmedText = msg.text.trim();
+    const pendingInThread = !trimmedText.startsWith("/")
+      ? this.decisions.findPendingDecisionByThread(msg.channel, msg.chatId, msg.threadId)
+      : null;
+    if (pendingInThread && (!msg.taskId || msg.taskId === pendingInThread.taskId)) {
       const res = await this.submitDecisionResolution({
         decisionId: pendingInThread.id,
         selectedOption: msg.text,
@@ -889,6 +1059,10 @@ export class LeaderHub extends EventEmitter {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    if (this.crashRestartTimer) {
+      clearTimeout(this.crashRestartTimer);
+      this.crashRestartTimer = null;
+    }
     this.decisions.cancelAll("LeaderHub shutting down");
     this.questions.cancelAll("LeaderHub shutting down");
     await this.workers.stopAll();

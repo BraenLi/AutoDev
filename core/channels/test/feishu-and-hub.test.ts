@@ -1,18 +1,22 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
-import { describe, it } from "node:test";
+import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_AUTODEV_CONFIG } from "../../contracts/src/index.ts";
 import { TaskStore } from "../../harness/src/index.ts";
 import { LeaderHub } from "../../hub/src/index.ts";
 import {
   buildFeishuInteractiveCard,
+  decryptFeishuPayload,
+  FeishuAdapter,
   parseFeishuCardAction,
   parseFeishuWebhookEvent,
+  verifyFeishuSignature,
 } from "../src/im/feishu-adapter.ts";
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -98,12 +102,169 @@ describe("Feishu Channel Adapter protocol & card builder", () => {
     assert.equal(callback.resolution?.channel, "feishu");
     assert.ok(callback.updatedCard);
   });
+
+  it("rejects unconfigured tokens, supports card url_verification & v2 card callbacks, and verifies AES encryption + signature", () => {
+    // Reject empty auth config
+    const noAuth = parseFeishuWebhookEvent(
+      { type: "url_verification", challenge: "c1" },
+      { verificationToken: "", allowedChatIds: [], allowedOpenIds: [] },
+    );
+    assert.ok(noAuth.unauthorized);
+
+    // Card callback url_verification challenge
+    const cardChallenge = parseFeishuCardAction(
+      { type: "url_verification", token: "secret-token", challenge: "card-ok" },
+      cfg,
+    );
+    assert.equal(cardChallenge.challenge, "card-ok");
+
+    // Feishu v2 card.action.trigger callback
+    const v2 = parseFeishuCardAction(
+      {
+        schema: "2.0",
+        header: {
+          event_id: "ev_card_1",
+          token: "secret-token",
+          event_type: "card.action.trigger",
+        },
+        event: {
+          operator: { open_id: "ou_alice" },
+          action: {
+            value: {
+              action: "resolve_decision",
+              decisionId: "DEC-777",
+              taskId: "TASK-002",
+              selectedOption: "CSV",
+            },
+          },
+        },
+      },
+      cfg,
+    );
+    assert.equal(v2.eventId, "ev_card_1");
+    assert.equal(v2.resolution?.decisionId, "DEC-777");
+    assert.equal(v2.resolution?.selectedOption, "CSV");
+    assert.ok((v2.responseBody as Record<string, unknown>)?.card);
+
+    // AES-256-CBC encrypt/decrypt + X-Lark-Signature check
+    const encryptKey = "my-feishu-encrypt-key";
+    const key = crypto.createHash("sha256").update(encryptKey, "utf8").digest();
+    const iv = crypto.randomBytes(16);
+    const cipher = crypto.createCipheriv("aes-256-cbc", key, iv);
+    const plain = JSON.stringify({ type: "url_verification", challenge: "enc-ok", token: "secret-token" });
+    const encrypted = Buffer.concat([iv, cipher.update(plain, "utf8"), cipher.final()]).toString("base64");
+    const decrypted = decryptFeishuPayload(encrypted, encryptKey);
+    assert.equal(decrypted.challenge, "enc-ok");
+
+    const rawBody = JSON.stringify({ encrypt: encrypted });
+    const ts = "1700000000";
+    const nonce = "abc123";
+    const sig = crypto
+      .createHash("sha256")
+      .update(ts + nonce + encryptKey + rawBody, "utf8")
+      .digest("hex");
+    assert.equal(
+      verifyFeishuSignature(
+        {
+          "x-lark-request-timestamp": ts,
+          "x-lark-request-nonce": nonce,
+          "x-lark-signature": sig,
+        },
+        rawBody,
+        encryptKey,
+      ),
+      true,
+    );
+    assert.equal(
+      verifyFeishuSignature(
+        {
+          "x-lark-request-timestamp": ts,
+          "x-lark-request-nonce": nonce,
+          "x-lark-signature": "0".repeat(64),
+        },
+        rawBody,
+        encryptKey,
+      ),
+      false,
+    );
+  });
+
+  it("deduplicates retried Feishu webhook events by event_id and matches paths with query strings", async () => {
+    const adapter = new FeishuAdapter({
+      appId: "cli_test",
+      appSecret: "sec_test",
+      verificationToken: "secret-token",
+      webhookPort: 0,
+      bindHost: "127.0.0.1",
+      webhookPath: "/feishu/events",
+      cardCallbackPath: "/feishu/card-action",
+      allowedChatIds: ["oc_team_rd"],
+      allowedOpenIds: ["ou_alice"],
+      apiBaseUrl: "https://open.feishu.cn/open-apis",
+    });
+
+    const received: unknown[] = [];
+    await adapter.start({
+      onInbound: async (msg) => {
+        received.push(msg);
+      },
+      onDecisionResolution: async () => {},
+    });
+
+    try {
+      const port = adapter.getListeningPort();
+      assert.ok(port);
+
+      const eventPayload = {
+        header: {
+          event_id: "ev_dup_001",
+          token: "secret-token",
+          event_type: "im.message.receive_v1",
+        },
+        event: {
+          sender: { sender_id: { open_id: "ou_alice" } },
+          message: {
+            chat_id: "oc_team_rd",
+            message_id: "om_dup_1",
+            content: JSON.stringify({ text: "hello" }),
+          },
+        },
+      };
+
+      const res1 = await fetch(`http://127.0.0.1:${port}/feishu/events?source=feishu`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(eventPayload),
+      });
+      assert.equal(res1.status, 200);
+
+      const res2 = await fetch(`http://127.0.0.1:${port}/feishu/events?retry=1`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(eventPayload),
+      });
+      assert.equal(res2.status, 200);
+      const body2 = (await res2.json()) as { duplicate?: boolean };
+      assert.equal(body2.duplicate, true);
+      assert.equal(received.length, 1);
+    } finally {
+      await adapter.stop();
+    }
+  });
 });
 
 describe("LeaderHub single-authoritative session + DecisionBus across CLI & Feishu", () => {
+  const tempDirs: string[] = [];
+  after(() => {
+    for (const dir of tempDirs) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("routes CLI & Feishu messages to Leader Pi RPC and resolves pending decisions across channels", async () => {
     fs.chmodSync(MOCK_PI, 0o755);
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "autodev-hub-"));
+    tempDirs.push(tmpDir);
     fs.mkdirSync(path.join(tmpDir, ".pi"), { recursive: true });
 
     const config = {
@@ -186,22 +347,28 @@ describe("LeaderHub single-authoritative session + DecisionBus across CLI & Feis
       assert.equal(resolution.channel, "feishu");
       assert.equal(resolvedNotifications.length, 1);
 
-      // Verify Unix Socket server accepts clients cleanly when permitted by host OS
-      await new Promise<void>((resolve) => {
+      // Verify Unix Socket server accepts clients cleanly and returns status ack
+      await new Promise<void>((resolve, reject) => {
         const socket = net.createConnection(socketPath);
-        socket.once("error", () => {
+        socket.once("error", (err) => {
           socket.destroy();
-          resolve();
+          reject(err);
         });
         socket.once("connect", () => {
           const rl = readline.createInterface({ input: socket });
           rl.once("line", (line) => {
-            const ack = JSON.parse(line) as Record<string, unknown>;
-            assert.equal(ack.type, "ack");
-            assert.equal(ack.ok, true);
-            rl.close();
-            socket.destroy();
-            resolve();
+            try {
+              const ack = JSON.parse(line) as Record<string, unknown>;
+              assert.equal(ack.type, "ack");
+              assert.equal(ack.ok, true);
+              rl.close();
+              socket.destroy();
+              resolve();
+            } catch (err) {
+              rl.close();
+              socket.destroy();
+              reject(err);
+            }
           });
           socket.write(JSON.stringify({ id: "s1", type: "get_status" }) + "\n");
         });

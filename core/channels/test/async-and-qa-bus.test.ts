@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, it } from "node:test";
+import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_AUTODEV_CONFIG } from "../../contracts/src/index.ts";
 import {
@@ -31,6 +31,12 @@ function initTempGitRepo(): string {
 }
 
 describe("Phase 2 Async Orchestration, Bidirectional Q&A Bus & Session Rollover", () => {
+  const tempRepos: string[] = [];
+  after(() => {
+    for (const dir of tempRepos) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
   it("enforces tiered session lifecycle policy (QA always fresh, Dev fixation reset at reworkRound >= 2)", () => {
     assert.equal(selectDefaultSessionMode("qa", 0), "new");
     assert.equal(selectDefaultSessionMode("qa", 2), "new");
@@ -45,6 +51,7 @@ describe("Phase 2 Async Orchestration, Bidirectional Q&A Bus & Session Rollover"
   it("dispatches Dev asynchronously without blocking Leader, supports live inspect & mid-flight steer, and wakes Leader on completion", async () => {
     fs.chmodSync(MOCK_PI, 0o755);
     const repo = initTempGitRepo();
+    tempRepos.push(repo);
     const config = { ...structuredClone(DEFAULT_AUTODEV_CONFIG), piCommand: MOCK_PI };
     const hub = new LeaderHub({ repoRoot: repo, config, socketPath: path.join(repo, "leader.sock") });
 
@@ -117,6 +124,7 @@ describe("Phase 2 Async Orchestration, Bidirectional Q&A Bus & Session Rollover"
   it("handles Fast-Path ask_leader (Leader answers in-place) AND Slow Suspend Path (escalate -> Feishu free-text reply -> resume session)", async () => {
     fs.chmodSync(MOCK_PI, 0o755);
     const repo = initTempGitRepo();
+    tempRepos.push(repo);
     const config = { ...structuredClone(DEFAULT_AUTODEV_CONFIG), piCommand: MOCK_PI };
     const hub = new LeaderHub({ repoRoot: repo, config, socketPath: path.join(repo, "leader.sock") });
 
@@ -268,6 +276,7 @@ describe("Phase 2 Async Orchestration, Bidirectional Q&A Bus & Session Rollover"
   it("supports Leader session graceful rollover with handoff snapshot and crash-safe pending decision recovery", async () => {
     fs.chmodSync(MOCK_PI, 0o755);
     const repo = initTempGitRepo();
+    tempRepos.push(repo);
     const config = { ...structuredClone(DEFAULT_AUTODEV_CONFIG), piCommand: MOCK_PI };
     const store = new TaskStore(repo, config.runtimeDir);
     const task = store.createTask({
@@ -313,6 +322,163 @@ describe("Phase 2 Async Orchestration, Bidirectional Q&A Bus & Session Rollover"
       });
       assert.equal(resolveRes.ok, true);
       assert.equal(store.getDecision(task.taskId, pendingDec.id).selectedOption, "Yes, enable VAT");
+    } finally {
+      await hub.stop();
+    }
+  });
+
+  it("enforces internal HTTP bridge auth, preserves multi-decision FIFO queue, and auto-recovers crashed Leader", async () => {
+    fs.chmodSync(MOCK_PI, 0o755);
+    const repo = initTempGitRepo();
+    tempRepos.push(repo);
+    const config = {
+      ...structuredClone(DEFAULT_AUTODEV_CONFIG),
+      piCommand: MOCK_PI,
+      leaderSession: { maxTurnsBeforeRollover: 80, maxCompletedTasksBeforeRollover: 1 },
+    };
+    const hub = new LeaderHub({
+      repoRoot: repo,
+      config,
+      socketPath: path.join(repo, "leader.sock"),
+      crashRestartDelayMs: 50,
+    });
+
+    const recoveredPromise = new Promise<Record<string, unknown>>((resolve) => {
+      hub.once("leader_recovered", (info: Record<string, unknown>) => resolve(info));
+    });
+
+    try {
+      await hub.start();
+
+      // 1. Internal HTTP bridge rejects missing/wrong token with 401 and accepts valid token
+      const unauthRes = await fetch(`${hub.getInternalBaseUrl()}/internal/worker/inspect`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      assert.equal(unauthRes.status, 401);
+
+      const authRes = await fetch(`${hub.getInternalBaseUrl()}/internal/worker/inspect`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-autodev-token": hub.getInternalToken(),
+        },
+        body: JSON.stringify({}),
+      });
+      assert.equal(authRes.status, 200);
+
+      // 2. Multi-decision FIFO queue in same Feishu thread & slash command is NOT swallowed
+      const store = new TaskStore(repo, config.runtimeDir);
+      const t1 = store.createTask({
+        title: "T1",
+        description: "d1",
+        source: { channel: "feishu", chatId: "oc_1", threadId: "om_shared" },
+      });
+      const d1 = store.createDecision(t1.taskId, "Question 1?", ["A", "B"]);
+      const d2 = store.createDecision(t1.taskId, "Question 2?", ["C", "D"]);
+
+      await hub.requestHumanDecisionAsync(d1, {
+        kind: "decision_request",
+        taskId: t1.taskId,
+        targetChannel: "feishu",
+        chatId: "oc_1",
+        threadId: "om_shared",
+        title: "Q1",
+        body: "Question 1?",
+        decisionId: d1.id,
+      });
+      await hub.requestHumanDecisionAsync(d2, {
+        kind: "decision_request",
+        taskId: t1.taskId,
+        targetChannel: "feishu",
+        chatId: "oc_1",
+        threadId: "om_shared",
+        title: "Q2",
+        body: "Question 2?",
+        decisionId: d2.id,
+      });
+
+      // Slash command in thread must NOT resolve d1!
+      const slashRes = await hub.submitInboundMessage({
+        id: "m-slash",
+        channel: "feishu",
+        chatId: "oc_1",
+        threadId: "om_shared",
+        senderId: "ou_u1",
+        text: "/status",
+        timestamp: new Date().toISOString(),
+      });
+      assert.equal(slashRes.ok, true);
+      assert.notEqual(slashRes.routedAs, "decision_free_text");
+      assert.equal(hub.getDecisionBus().listPending().length, 2);
+
+      // Free-text resolves d1 first, keeping d2 intact in thread queue!
+      const ft1 = await hub.submitInboundMessage({
+        id: "m-ft1",
+        channel: "feishu",
+        chatId: "oc_1",
+        threadId: "om_shared",
+        senderId: "ou_u1",
+        text: "A",
+        timestamp: new Date().toISOString(),
+      });
+      assert.equal(ft1.resolvedDecisionId, d1.id);
+      assert.equal(hub.getDecisionBus().listPending().length, 1);
+
+      const ft2 = await hub.submitInboundMessage({
+        id: "m-ft2",
+        channel: "feishu",
+        chatId: "oc_1",
+        threadId: "om_shared",
+        senderId: "ou_u1",
+        text: "D",
+        timestamp: new Date().toISOString(),
+      });
+      assert.equal(ft2.resolvedDecisionId, d2.id);
+      assert.equal(hub.getDecisionBus().listPending().length, 0);
+
+      // 3. Leader crash self-healing: force Leader exit -> Hub auto-recovers with handoff snapshot
+      const sessionBeforeCrash = hub.getLeaderSessionInfo().sessionId;
+      await hub.submitInboundMessage({
+        id: "m-crash",
+        channel: "cli",
+        senderId: "lgen",
+        text: "CRASH_LEADER_NOW",
+        timestamp: new Date().toISOString(),
+      });
+
+      const recoveredInfo = await recoveredPromise;
+      assert.notEqual(recoveredInfo.sessionId, sessionBeforeCrash);
+      assert.equal(recoveredInfo.crashRecoveryCount, 1);
+
+      // After recovery, Leader accepts new messages seamlessly
+      const afterCrashRes = await hub.submitInboundMessage({
+        id: "m-after",
+        channel: "cli",
+        senderId: "lgen",
+        text: "Are you back?",
+        timestamp: new Date().toISOString(),
+      });
+      assert.equal(afterCrashRes.ok, true);
+
+      // 4. maxCompletedTasksBeforeRollover triggers automatic session rollover
+      const rotBefore = hub.getLeaderSessionInfo().rotationCount;
+      store.transitionTask(t1.taskId, "DISCOVERY", "d");
+      store.transitionTask(t1.taskId, "DEVELOPMENT", "d");
+      store.transitionTask(t1.taskId, "ACCEPTANCE", "d");
+      store.transitionTask(t1.taskId, "READY_TO_RELEASE", "d");
+      store.transitionTask(t1.taskId, "COMPLETED", "done");
+
+      await hub.submitInboundMessage({
+        id: "m-trigger-rollover",
+        channel: "cli",
+        senderId: "lgen",
+        text: "ping after task completed",
+        timestamp: new Date().toISOString(),
+      });
+      await new Promise((r) => setTimeout(r, 150));
+      assert.ok(hub.getLeaderSessionInfo().rotationCount > rotBefore);
     } finally {
       await hub.stop();
     }

@@ -30,9 +30,14 @@ interface PiExtensionAPI {
 async function postToHubBridge(endpoint: string, body: unknown): Promise<Record<string, unknown> | null> {
   const baseUrl = process.env.AUTODEV_HUB_INTERNAL_URL;
   if (!baseUrl) return null;
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  const token = process.env.AUTODEV_HUB_INTERNAL_TOKEN;
+  if (token) {
+    headers["x-autodev-token"] = token;
+  }
   const res = await fetch(`${baseUrl.replace(/\/+$/, "")}${endpoint}`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers,
     body: JSON.stringify(body),
   });
   if (!res.ok) {

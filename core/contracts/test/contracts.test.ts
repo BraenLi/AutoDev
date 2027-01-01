@@ -112,4 +112,50 @@ describe("packages/contracts artifact validators", () => {
     });
     assert.equal(ok.ok, true);
   });
+
+  it("enforces task_id consistency, valid commit SHA format, and PASS quality criteria", () => {
+    const mismatch = validateAcceptanceCriteria(
+      {
+        task_id: "TASK-OTHER",
+        version: "1.0",
+        criteria: [
+          {
+            id: "AC-001",
+            description: "desc",
+            verification_type: "unit",
+            expected_behavior: "ok",
+            priority: "must",
+          },
+        ],
+      },
+      "TASK-1",
+    );
+    assert.equal(mismatch.ok, false);
+    assert.match(mismatch.errors.join("\n"), /does not match expected task/);
+
+    const shortShaPassFail = validateAcceptanceReport(
+      {
+        task_id: "TASK-1",
+        tested_commit_sha: "a",
+        verdict: "PASS",
+        summary: "suspiciously passing",
+        ac_results: [{ ac_id: "AC-001", status: "failed", evidence: "failed test" }],
+        quality_metrics: {
+          tests_total: 1,
+          tests_passed: 0,
+          tests_failed: 1,
+          build_passed: false,
+          security_issues: 0,
+        },
+      },
+      ["AC-001"],
+      { expectedTaskId: "TASK-1", mustAcIds: ["AC-001"] },
+    );
+    assert.equal(shortShaPassFail.ok, false);
+    const errText = shortShaPassFail.errors.join("\n");
+    assert.match(errText, /tested_commit_sha must be a valid git commit hash/);
+    assert.match(errText, /build_passed is not true/);
+    assert.match(errText, /tests_failed is 1/);
+    assert.match(errText, /MUST criterion AC-001/);
+  });
 });

@@ -2,6 +2,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { loadAutoDevConfig, type FeishuChannelConfig } from "../../../contracts/src/index.ts";
 import { EvolutionManager, TaskStore } from "../../../harness/src/index.ts";
 import { LeaderHub } from "../../../hub/src/index.ts";
@@ -175,10 +176,19 @@ async function main(): Promise<void> {
   process.exitCode = 1;
 }
 
-const isDirectRun =
-  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname);
+function isDirectExecution(): boolean {
+  if (!process.argv[1]) return false;
+  try {
+    return (
+      fs.realpathSync(path.resolve(process.argv[1])) ===
+      fs.realpathSync(fileURLToPath(import.meta.url))
+    );
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  }
+}
 
-if (isDirectRun) {
+if (isDirectExecution()) {
   main().catch((err) => {
     console.error(`[AutoDev Fatal] ${(err as Error).message}`);
     process.exit(1);

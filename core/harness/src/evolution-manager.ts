@@ -12,6 +12,7 @@ import {
 } from "../../contracts/src/index.ts";
 import type { PathGuardPolicy } from "./extensions/path-guard.ts";
 import { PiRpcClient, type PiRpcEvent } from "./pi-rpc-client.ts";
+import { withFileLock, writeFileAtomic } from "./state-machine.ts";
 import {
   buildCellEvolutionAllowlist,
   buildCellImmutablePaths,
@@ -57,21 +58,23 @@ export class EvolutionManager {
     payload: Record<string, unknown>,
   ): EvolutionLedgerEvent {
     const ledgerPath = this.getLedgerPath();
-    let seq = 1;
-    if (fs.existsSync(ledgerPath)) {
-      const content = fs.readFileSync(ledgerPath, "utf8").trim();
-      if (content) seq = content.split("\n").length + 1;
-    }
-    const event: EvolutionLedgerEvent = {
-      seq,
-      timestamp: new Date().toISOString(),
-      role,
-      actor,
-      type,
-      payload,
-    };
-    fs.appendFileSync(ledgerPath, JSON.stringify(event) + "\n", "utf8");
-    return event;
+    return withFileLock(ledgerPath, () => {
+      let seq = 1;
+      if (fs.existsSync(ledgerPath)) {
+        const content = fs.readFileSync(ledgerPath, "utf8").trim();
+        if (content) seq = content.split("\n").length + 1;
+      }
+      const event: EvolutionLedgerEvent = {
+        seq,
+        timestamp: new Date().toISOString(),
+        role,
+        actor,
+        type,
+        payload,
+      };
+      fs.appendFileSync(ledgerPath, JSON.stringify(event) + "\n", "utf8");
+      return event;
+    });
   }
 
   readLedger(): EvolutionLedgerEvent[] {
@@ -107,7 +110,7 @@ export class EvolutionManager {
       }
     }
 
-    return proposals.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return proposals.sort((a, b) => (b.createdAt ?? "").localeCompare(a.createdAt ?? ""));
   }
 
   reviewProposal(
@@ -147,6 +150,18 @@ export class EvolutionManager {
     if (proposal.status !== "pending") {
       return { ok: false, error: `Proposal ${proposalId} is already ${proposal.status}` };
     }
+    if (proposal.targetSubpath !== ".pi/AGENTS.md") {
+      return {
+        ok: false,
+        error: `Proposal ${proposalId} has invalid targetSubpath "${String(proposal.targetSubpath)}"; only ".pi/AGENTS.md" is permitted`,
+      };
+    }
+    if (!proposal.sectionHeading?.trim() || !proposal.proposedAddition?.trim()) {
+      return {
+        ok: false,
+        error: `Proposal ${proposalId} must have non-empty sectionHeading and proposedAddition`,
+      };
+    }
 
     const now = new Date().toISOString();
     proposal.status = decision === "approve" ? "approved" : "rejected";
@@ -161,14 +176,15 @@ export class EvolutionManager {
         return { ok: false, error: `Cell charter not found: ${charterPath}` };
       }
       const existing = fs.readFileSync(charterPath, "utf8").trimEnd();
+      const safeHeading = proposal.sectionHeading.replace(/[\r\n]+/g, " ").trim();
       const block = [
         "",
-        `## ${proposal.sectionHeading} (${proposal.id})`,
+        `## ${safeHeading} (${proposal.id})`,
         "",
         proposal.proposedAddition.trim(),
         "",
       ].join("\n");
-      fs.writeFileSync(charterPath, existing + "\n" + block, "utf8");
+      writeFileAtomic(charterPath, existing + "\n" + block);
 
       this.appendLedger(role, reviewer, "proposal_approved", {
         proposalId: proposal.id,
@@ -184,7 +200,7 @@ export class EvolutionManager {
       });
     }
 
-    fs.writeFileSync(matchedPath, JSON.stringify(proposal, null, 2) + "\n", "utf8");
+    writeFileAtomic(matchedPath, JSON.stringify(proposal, null, 2) + "\n");
     return { ok: true, proposal, charterPath };
   }
 
@@ -314,6 +330,7 @@ export class EvolutionManager {
         .join("\n");
 
       const waitEnd = client.waitForAgentEnd(300_000);
+      waitEnd.catch(() => {});
       await client.prompt(prompt);
       await waitEnd;
     } catch (err) {

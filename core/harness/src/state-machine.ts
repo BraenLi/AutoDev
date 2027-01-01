@@ -36,6 +36,60 @@ export interface CreateWorkerQuestionInput {
   resumeSessionDir?: string;
 }
 
+const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(ms: number): void {
+  Atomics.wait(SLEEP_BUF, 0, 0, ms);
+}
+
+export function writeFileAtomic(filePath: string, content: string): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  fs.writeFileSync(tmpPath, content, "utf8");
+  fs.renameSync(tmpPath, filePath);
+}
+
+export function withFileLock<T>(targetPath: string, fn: () => T, timeoutMs = 5_000): T {
+  const lockPath = `${targetPath}.lock`;
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const deadline = Date.now() + timeoutMs;
+
+  while (true) {
+    try {
+      const fd = fs.openSync(lockPath, "wx");
+      fs.writeSync(fd, `${process.pid}\n`);
+      fs.closeSync(fd);
+      break;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "EEXIST") throw err;
+      try {
+        const stat = fs.statSync(lockPath);
+        if (Date.now() - stat.mtimeMs > 10_000) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out acquiring file lock for ${targetPath}`);
+      }
+      sleepSync(10);
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    try {
+      fs.unlinkSync(lockPath);
+    } catch {
+      // ignore
+    }
+  }
+}
+
 export class TaskStore {
   private tasksRoot: string;
 
@@ -167,11 +221,14 @@ export class TaskStore {
   }
 
   updateTask(taskId: string, updater: (manifest: TaskManifest) => void): TaskManifest {
-    const manifest = this.getTask(taskId);
-    updater(manifest);
-    manifest.updatedAt = new Date().toISOString();
-    this.writeManifest(manifest);
-    return manifest;
+    const manifestPath = this.getManifestPath(taskId);
+    return withFileLock(manifestPath, () => {
+      const manifest = this.getTask(taskId);
+      updater(manifest);
+      manifest.updatedAt = new Date().toISOString();
+      this.writeManifest(manifest);
+      return manifest;
+    });
   }
 
   transitionTask(
@@ -180,23 +237,28 @@ export class TaskStore {
     reason: string,
     actor: AgentRole | "human" | "harness" | "hub" = "leader",
   ): TaskManifest {
-    const manifest = this.getTask(taskId);
-    const fromState = manifest.state;
-    const allowed = ALLOWED_TRANSITIONS[fromState];
+    const manifestPath = this.getManifestPath(taskId);
+    let fromState!: TaskState;
+    const manifest = withFileLock(manifestPath, () => {
+      const current = this.getTask(taskId);
+      fromState = current.state;
+      const allowed = ALLOWED_TRANSITIONS[fromState];
 
-    if (!allowed.includes(toState)) {
-      throw new Error(
-        `Invalid state transition for ${taskId}: ${fromState} -> ${toState} (allowed: ${allowed.join(", ") || "none"})`,
-      );
-    }
+      if (!allowed.includes(toState)) {
+        throw new Error(
+          `Invalid state transition for ${taskId}: ${fromState} -> ${toState} (allowed: ${allowed.join(", ") || "none"})`,
+        );
+      }
 
-    manifest.previousState = fromState;
-    manifest.state = toState;
-    if (toState === "REWORK") {
-      manifest.reworkRound += 1;
-    }
-    manifest.updatedAt = new Date().toISOString();
-    this.writeManifest(manifest);
+      current.previousState = fromState;
+      current.state = toState;
+      if (toState === "REWORK") {
+        current.reworkRound += 1;
+      }
+      current.updatedAt = new Date().toISOString();
+      this.writeManifest(current);
+      return current;
+    });
 
     this.appendLedger(taskId, actor, "state_transition", {
       fromState,
@@ -215,25 +277,27 @@ export class TaskStore {
     payload: Record<string, unknown>,
   ): LedgerEvent {
     const ledgerPath = this.getLedgerPath(taskId);
-    let seq = 1;
-    if (fs.existsSync(ledgerPath)) {
-      const content = fs.readFileSync(ledgerPath, "utf8").trim();
-      if (content) {
-        seq = content.split("\n").length + 1;
+    return withFileLock(ledgerPath, () => {
+      let seq = 1;
+      if (fs.existsSync(ledgerPath)) {
+        const content = fs.readFileSync(ledgerPath, "utf8").trim();
+        if (content) {
+          seq = content.split("\n").length + 1;
+        }
       }
-    }
 
-    const event: LedgerEvent = {
-      seq,
-      timestamp: new Date().toISOString(),
-      taskId,
-      actor,
-      type,
-      payload,
-    };
+      const event: LedgerEvent = {
+        seq,
+        timestamp: new Date().toISOString(),
+        taskId,
+        actor,
+        type,
+        payload,
+      };
 
-    fs.appendFileSync(ledgerPath, JSON.stringify(event) + "\n", "utf8");
-    return event;
+      fs.appendFileSync(ledgerPath, JSON.stringify(event) + "\n", "utf8");
+      return event;
+    });
   }
 
   readLedger(taskId: string): LedgerEvent[] {
@@ -262,7 +326,7 @@ export class TaskStore {
       requestedAt: new Date().toISOString(),
     };
     const filePath = path.join(this.getDecisionsDir(taskId), `${id}.json`);
-    fs.writeFileSync(filePath, JSON.stringify(record, null, 2) + "\n", "utf8");
+    writeFileAtomic(filePath, JSON.stringify(record, null, 2) + "\n");
 
     this.updateTask(taskId, (m) => {
       m.pendingDecisionId = id;
@@ -282,6 +346,21 @@ export class TaskStore {
       throw new Error(`Decision not found: ${decisionId} (task ${taskId})`);
     }
     return JSON.parse(fs.readFileSync(filePath, "utf8")) as DecisionRecord;
+  }
+
+  listDecisions(taskId: string): DecisionRecord[] {
+    const dir = path.join(this.getTaskDir(taskId), "decisions");
+    if (!fs.existsSync(dir)) return [];
+    const results: DecisionRecord[] = [];
+    for (const file of fs.readdirSync(dir)) {
+      if (!file.endsWith(".json")) continue;
+      try {
+        results.push(JSON.parse(fs.readFileSync(path.join(dir, file), "utf8")) as DecisionRecord);
+      } catch {
+        // ignore
+      }
+    }
+    return results.sort((a, b) => a.requestedAt.localeCompare(b.requestedAt));
   }
 
   listAllPendingDecisions(): DecisionRecord[] {
@@ -314,14 +393,17 @@ export class TaskStore {
     if (!fs.existsSync(filePath)) {
       throw new Error(`Decision not found: ${decisionId} (task ${taskId})`);
     }
-    const record = JSON.parse(fs.readFileSync(filePath, "utf8")) as DecisionRecord;
-    record.status = "resolved";
-    record.selectedOption = selectedOption;
-    record.resolvedBy = resolvedBy;
-    record.resolvedChannel = channel;
-    record.comment = comment;
-    record.resolvedAt = new Date().toISOString();
-    fs.writeFileSync(filePath, JSON.stringify(record, null, 2) + "\n", "utf8");
+    const record = withFileLock(filePath, () => {
+      const current = JSON.parse(fs.readFileSync(filePath, "utf8")) as DecisionRecord;
+      current.status = "resolved";
+      current.selectedOption = selectedOption;
+      current.resolvedBy = resolvedBy;
+      current.resolvedChannel = channel;
+      current.comment = comment;
+      current.resolvedAt = new Date().toISOString();
+      writeFileAtomic(filePath, JSON.stringify(current, null, 2) + "\n");
+      return current;
+    });
 
     this.updateTask(taskId, (m) => {
       if (m.pendingDecisionId === decisionId) {
@@ -356,7 +438,7 @@ export class TaskStore {
       createdAt: new Date().toISOString(),
     };
     const filePath = path.join(this.getQuestionsDir(input.taskId), `${id}.json`);
-    fs.writeFileSync(filePath, JSON.stringify(record, null, 2) + "\n", "utf8");
+    writeFileAtomic(filePath, JSON.stringify(record, null, 2) + "\n");
     this.appendLedger(input.taskId, input.role, "worker_question_asked", {
       questionId: id,
       runId: input.runId,
@@ -414,11 +496,13 @@ export class TaskStore {
     questionId: string,
     updater: (record: WorkerQuestionRecord) => void,
   ): WorkerQuestionRecord {
-    const record = this.getWorkerQuestion(taskId, questionId);
-    updater(record);
     const filePath = path.join(this.getQuestionsDir(taskId), `${questionId}.json`);
-    fs.writeFileSync(filePath, JSON.stringify(record, null, 2) + "\n", "utf8");
-    return record;
+    return withFileLock(filePath, () => {
+      const record = this.getWorkerQuestion(taskId, questionId);
+      updater(record);
+      writeFileAtomic(filePath, JSON.stringify(record, null, 2) + "\n");
+      return record;
+    });
   }
 
   getTaskSnapshot(taskId: string): Record<string, unknown> {
@@ -448,6 +532,6 @@ export class TaskStore {
 
   private writeManifest(manifest: TaskManifest): void {
     const manifestPath = this.getManifestPath(manifest.taskId);
-    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n", "utf8");
+    writeFileAtomic(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
   }
 }

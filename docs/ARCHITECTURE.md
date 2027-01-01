@@ -10,7 +10,7 @@ AutoDev 采用**纯 Pi CLI 底座 + 根目录一级自治单元格 + 双层权�
 - **双层权限分治（可自进化区 vs 不可变护栏区）**：
   - **可自进化与自净化区**：各子 Agent 拥有自身 `.pi/skills/`、`memory/`、`proposals/`（及 `QA/suites/`）的自主读写权，可在任务复盘或净化阶段沉淀领域经验、提炼技能、清理过期上下文。
   - **不可变红线与核心底座**：各子 Agent 的 `.pi/AGENTS.md`、`.pi/settings.json`、`.pi/extensions/`、其他角色单元格、Leader 根目录 `.pi/` 以及 `core/` 均受外置强制挂载的 `core/harness/src/extensions/path-guard.ts` 保护，防止 Reward Hacking 或自我放水。
-  - **宪章进化闭环**：子 Agent 若认为自身核心红线需要迭代，可将结构化修订提案写入 `<Cell>/proposals/`，由外层 **Leader** 审阅批准后落盘到 `<Cell>/.pi/AGENTS.md` 并记录到 `runtime/evolution-ledger.jsonl`。
+  - **宪章进化闭环**：子 Agent 若认为自身核心红线需要迭代，可将结构化修订提案写入 `<Cell>/proposals/`，由外层 **Leader** 审阅批准后落盘到 `<Cell>/.pi/AGENTS.md` 并记录到 `runtime/evolution/evolution-ledger.jsonl`。
 - **同仓业务隔离（Git Worktree）**：
   - Dev 的商用业务代码改动隔离在 `runtime/workspaces/dev/<TASK_ID>/product/` 分支 Worktree 中提交，绝不与 `Dev/memory/` 等自进化文件混在同一业务 PR；
   - QA 的验收隔离在 `runtime/workspaces/qa/<TASK_ID>/` 只读 detached Worktree 中检出精确 `commit_sha`，严禁修改业务源码。
@@ -88,7 +88,7 @@ flowchart TD
 
 1. **任务内自沉淀**：Worker 在完成任务后可将有价值的避坑规则或测试模式精简沉淀到自身 `memory/` 或 `.pi/skills/`。
 2. **宪章修订提案**：Worker 若发现自身 `AGENTS.md` 存在规则冲突或缺失，提交 JSON 提案至 `<Cell>/proposals/`；Leader 通过 `list_proposals` / `review_proposal` 审核并决定是否合入 `<Cell>/.pi/AGENTS.md`。
-3. **周期性自净化（Purification）**：Leader 通过 `get_cell_health` 监控各单元格记忆体量与待审提案；超阈值或返工率升高时，调用 `dispatch_purification` 在**无业务代码写权限**的安全上下文中触发对应单元格整理、去重与瘦身，所有进化动作记入 `runtime/evolution-ledger.jsonl`，并可按独立 Git Commit 回滚。
+3. **周期性自净化（Purification）**：Leader 通过 `get_cell_health` 监控各单元格记忆体量与待审提案；超阈值或返工率升高时，调用 `dispatch_purification` 在**无业务代码写权限**的安全上下文中触发对应单元格整理、去重与瘦身，所有进化动作记入 `runtime/evolution/evolution-ledger.jsonl`，并可按独立 Git Commit 回滚。
 
 ## 5. 各角色已安装的 Pi 插件矩阵（极简必需原则）
 

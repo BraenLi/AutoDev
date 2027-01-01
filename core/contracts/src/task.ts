@@ -1,4 +1,4 @@
-import type { AgentRole } from "./config.ts";
+import type { AgentRole, WorkerRole } from "./config.ts";
 
 export type TaskState =
   | "INTAKE"
@@ -99,6 +99,8 @@ export interface TaskManifest {
   baseBranch: string;
   devBranch: string;
   latestCommitSha?: string;
+  mergeCommitSha?: string;
+  lastSessionDirs?: Partial<Record<WorkerRole, string>>;
   reworkRound: number;
   maxReworkRounds: number;
   source: ChannelSource;
@@ -132,6 +134,7 @@ export interface LedgerEvent {
     | "decision_requested"
     | "decision_resolved"
     | "human_notified"
-    | "leader_session_rotated";
+    | "leader_session_rotated"
+    | "task_released";
   payload: Record<string, unknown>;
 }

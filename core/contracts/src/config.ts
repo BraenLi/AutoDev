@@ -17,6 +17,7 @@ export interface FeishuChannelConfig {
   verificationToken: string;
   encryptKey?: string;
   webhookPort: number;
+  bindHost?: string;
   webhookPath: string;
   cardCallbackPath: string;
   allowedChatIds: string[];

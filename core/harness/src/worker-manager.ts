@@ -14,7 +14,7 @@ import {
   type WorkerRunResult,
   type WorkOrder,
 } from "../../contracts/src/index.ts";
-import { evaluateContractGate } from "./contract-gate.ts";
+import { evaluateContractGate, type ContractGateResult } from "./contract-gate.ts";
 import type { PathGuardPolicy } from "./extensions/path-guard.ts";
 import { PiRpcClient, type PiRpcEvent } from "./pi-rpc-client.ts";
 import type { TaskStore } from "./state-machine.ts";
@@ -94,6 +94,8 @@ export function selectDefaultSessionMode(
 
 export interface WorkerManagerOptions {
   hubInternalUrl?: string;
+  hubInternalToken?: string;
+  maxRecentSnapshots?: number;
 }
 
 export class WorkerManager extends EventEmitter {
@@ -102,6 +104,8 @@ export class WorkerManager extends EventEmitter {
   private store: TaskStore;
   private worktrees: WorktreeManager;
   private hubInternalUrl?: string;
+  private hubInternalToken?: string;
+  private maxRecentSnapshots: number;
   private activeRuns = new Map<string, ActiveRun>();
   private recentSnapshots = new Map<string, WorkerProgressSnapshot>();
 
@@ -118,10 +122,15 @@ export class WorkerManager extends EventEmitter {
     this.store = store;
     this.worktrees = worktrees;
     this.hubInternalUrl = options?.hubInternalUrl;
+    this.hubInternalToken = options?.hubInternalToken;
+    this.maxRecentSnapshots = options?.maxRecentSnapshots ?? 200;
   }
 
-  setHubInternalUrl(url: string): void {
+  setHubInternalUrl(url: string, token?: string): void {
     this.hubInternalUrl = url;
+    if (token !== undefined) {
+      this.hubInternalToken = token;
+    }
   }
 
   listActiveRuns(): Array<{ runId: string; taskId: string; role: WorkerRole }> {
@@ -220,7 +229,7 @@ export class WorkerManager extends EventEmitter {
       request.resumeSessionDir,
     );
 
-    const { cwd, guardPolicy, expectedCommitSha, devWorktreePath, evolutionPaths } =
+    const { cwd, guardPolicy, expectedCommitSha, devWorktreePath, qaWorktreePath, evolutionPaths } =
       this.prepareIsolation(request, manifest.baseBranch, manifest.latestCommitSha);
 
     const expectedOutputDir = this.store.getArtifactDir(request.taskId, request.role);
@@ -243,19 +252,31 @@ export class WorkerManager extends EventEmitter {
     fs.writeFileSync(workOrderPath, JSON.stringify(workOrder, null, 2) + "\n", "utf8");
 
     const sessionBaseDir = this.store.getSessionDir(request.taskId, request.role);
+    const priorSessionDir = manifest.lastSessionDirs?.[request.role];
+    const reusingPriorSession =
+      !request.resumeSessionDir &&
+      sessionMode === "resume" &&
+      Boolean(priorSessionDir && fs.existsSync(priorSessionDir));
+
     const sessionDir = request.resumeSessionDir
       ? path.resolve(request.resumeSessionDir)
-      : sessionMode === "resume"
-        ? path.join(sessionBaseDir, "persistent")
+      : reusingPriorSession
+        ? path.resolve(priorSessionDir!)
         : path.join(sessionBaseDir, runId);
+    const continueSession = Boolean(request.resumeSessionDir) || reusingPriorSession;
     fs.mkdirSync(sessionDir, { recursive: true });
+
+    this.store.updateTask(request.taskId, (m) => {
+      m.lastSessionDirs = { ...(m.lastSessionDirs ?? {}), [request.role]: sessionDir };
+    });
 
     const logPath = path.join(this.store.getLogsDir(request.taskId), `${runId}.jsonl`);
     const cellDir = resolveCellDir(this.repoRoot, this.config, request.role);
     const agentConfigDir = path.join(cellDir, ".pi");
-    const piArgs = this.buildPiArgs(request.role, sessionDir, Boolean(request.resumeSessionDir));
+    const piArgs = this.buildPiArgs(request.role, sessionDir, continueSession);
 
     const hubUrl = this.hubInternalUrl ?? process.env.AUTODEV_HUB_INTERNAL_URL;
+    const hubToken = this.hubInternalToken ?? process.env.AUTODEV_HUB_INTERNAL_TOKEN;
     const client = new PiRpcClient({
       command: this.config.piCommand,
       args: piArgs,
@@ -268,11 +289,13 @@ export class WorkerManager extends EventEmitter {
         AUTODEV_RUN_ID: runId,
         AUTODEV_ROLE: request.role,
         AUTODEV_SESSION_DIR: sessionDir,
+        AUTODEV_CONTINUE_SESSION: continueSession ? "1" : "0",
         AUTODEV_WORK_ORDER_PATH: workOrderPath,
         AUTODEV_GUARD_POLICY: JSON.stringify(guardPolicy),
         AUTODEV_MAX_QUESTIONS_PER_RUN: String(this.config.workerComm.maxQuestionsPerRun),
         AUTODEV_FAST_PATH_TIMEOUT_SEC: String(this.config.workerComm.fastPathTimeoutSec),
         ...(hubUrl ? { AUTODEV_HUB_INTERNAL_URL: hubUrl } : {}),
+        ...(hubToken ? { AUTODEV_HUB_INTERNAL_TOKEN: hubToken } : {}),
       },
     });
 
@@ -320,6 +343,7 @@ export class WorkerManager extends EventEmitter {
       budget,
       manifest,
       devWorktreePath,
+      qaWorktreePath,
       expectedCommitSha,
     }).then((result) => {
       resolveCompletion(result);
@@ -348,6 +372,7 @@ export class WorkerManager extends EventEmitter {
     budget: BudgetConfig;
     manifest: ReturnType<TaskStore["getTask"]>;
     devWorktreePath?: string;
+    qaWorktreePath?: string;
     expectedCommitSha?: string;
   }): Promise<WorkerRunResult> {
     const {
@@ -360,6 +385,7 @@ export class WorkerManager extends EventEmitter {
       budget,
       manifest,
       devWorktreePath,
+      qaWorktreePath,
       expectedCommitSha,
     } = ctx;
 
@@ -405,13 +431,11 @@ export class WorkerManager extends EventEmitter {
     let stopReason: WorkerRunResult["stopReason"] = "completed";
     let suspendedQuestionId: string | undefined;
     let escalatedDecisionId: string | undefined;
-    let gateResult = {
+    let gateResult: ContractGateResult = {
       ok: false,
-      errors: [] as string[],
-      artifactPaths: [] as string[],
+      errors: [],
+      artifactPaths: [],
       summary: "",
-      commitSha: undefined as string | undefined,
-      verdict: undefined as WorkerRunResult["verdict"],
     };
 
     const suspensionMarkerPath = path.join(
@@ -444,6 +468,15 @@ export class WorkerManager extends EventEmitter {
         gateResult.summary = `Suspended cleanly awaiting human answer for ${marker.questionId ?? "question"} (${marker.reason ?? "human decision"}). Session preserved at ${sessionDir}.`;
       } else {
         for (let attempt = 0; attempt <= this.config.maxContractGateRetries; attempt++) {
+          if (activeRun.abortedByLeader) {
+            stopReason = "aborted";
+            break;
+          }
+          if (budgetExceeded) {
+            stopReason = "budget_exceeded";
+            break;
+          }
+
           gateResult = evaluateContractGate({
             taskId: request.taskId,
             role: request.role,
@@ -451,6 +484,8 @@ export class WorkerManager extends EventEmitter {
             devDir: manifest.artifacts.devDir,
             qaDir: manifest.artifacts.qaDir,
             devWorktreePath,
+            qaWorktreePath,
+            expectedBaseBranch: manifest.baseBranch,
             expectedCommitSha,
             productRoot: this.config.productRoot,
             protectedControlPlanePaths: this.config.protectedControlPlanePaths,
@@ -479,6 +514,14 @@ export class WorkerManager extends EventEmitter {
               ].join("\n"),
             );
             await repairWait;
+            if (activeRun.abortedByLeader) {
+              stopReason = "aborted";
+              break;
+            }
+            if (budgetExceeded) {
+              stopReason = "budget_exceeded";
+              break;
+            }
           } else {
             stopReason = "contract_failed";
           }
@@ -541,6 +584,11 @@ export class WorkerManager extends EventEmitter {
           ? "suspended_for_human"
           : "failed";
     this.recentSnapshots.set(runId, this.toSnapshot(activeRun, finalStatus));
+    while (this.recentSnapshots.size > this.maxRecentSnapshots) {
+      const oldestKey = this.recentSnapshots.keys().next().value;
+      if (!oldestKey) break;
+      this.recentSnapshots.delete(oldestKey);
+    }
 
     this.store.appendLedger(
       request.taskId,
@@ -593,6 +641,7 @@ export class WorkerManager extends EventEmitter {
     guardPolicy: PathGuardPolicy;
     expectedCommitSha?: string;
     devWorktreePath?: string;
+    qaWorktreePath?: string;
     evolutionPaths: string[];
   } {
     const pmDir = this.store.getArtifactDir(request.taskId, "pm");
@@ -648,6 +697,7 @@ export class WorkerManager extends EventEmitter {
     const qaSandbox = this.worktrees.getQaSandboxPath(request.taskId);
     return {
       cwd: qaWt.path,
+      qaWorktreePath: qaWt.path,
       expectedCommitSha: qaWt.commitSha,
       evolutionPaths,
       guardPolicy: {

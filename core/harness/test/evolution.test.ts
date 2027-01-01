@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, it } from "node:test";
+import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_AUTODEV_CONFIG, type CharterProposal } from "../../contracts/src/index.ts";
 import { EvolutionManager } from "../src/index.ts";
@@ -28,8 +28,16 @@ function createTempCellRepo(): string {
 }
 
 describe("Scheme C EvolutionManager (cell health, charter proposals, self-purification)", () => {
+  const tempRepos: string[] = [];
+  after(() => {
+    for (const dir of tempRepos) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("reviews charter proposals (approve updates AGENTS.md, reject preserves AGENTS.md)", () => {
     const repo = createTempCellRepo();
+    tempRepos.push(repo);
     const evo = new EvolutionManager(repo, DEFAULT_AUTODEV_CONFIG);
 
     const p1: CharterProposal = {
@@ -75,11 +83,32 @@ describe("Scheme C EvolutionManager (cell health, charter proposals, self-purifi
 
     assert.equal(evo.listProposals(undefined, "pending").length, 0);
     assert.equal(evo.readLedger().length, 2);
+
+    // Reject malformed proposal with invalid targetSubpath or missing fields
+    fs.writeFileSync(
+      path.join(repo, "PM/proposals/PROP-BAD.json"),
+      JSON.stringify({
+        id: "PROP-BAD",
+        role: "pm",
+        title: "Escape attempt",
+        rationale: "test",
+        targetSubpath: "../../core/harness/src/index.ts",
+        sectionHeading: "Bad",
+        proposedAddition: "hack",
+        status: "pending",
+      }),
+    );
+    // listProposals should not throw even if createdAt is missing
+    assert.ok(evo.listProposals("pm", "pending").some((p) => p.id === "PROP-BAD"));
+    const badRes = evo.reviewProposal("pm", "PROP-BAD", "approve", "should fail");
+    assert.equal(badRes.ok, false);
+    assert.match(badRes.error ?? "", /invalid targetSubpath/);
   });
 
   it("detects memory bloat and runs sandboxed self-purification to compact cell memory", async () => {
     fs.chmodSync(MOCK_PI, 0o755);
     const repo = createTempCellRepo();
+    tempRepos.push(repo);
     const config = {
       ...structuredClone(DEFAULT_AUTODEV_CONFIG),
       piCommand: MOCK_PI,

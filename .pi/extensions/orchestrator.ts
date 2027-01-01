@@ -3,11 +3,17 @@ import path from "node:path";
 import {
   loadAutoDevConfig,
   type DispatchMode,
+  type ReleaseGateMode,
   type TaskState,
   type WorkerQuestionRecord,
   type WorkerRole,
 } from "../../core/contracts/src/index.ts";
-import { TaskStore, WorkerManager, WorktreeManager } from "../../core/harness/src/index.ts";
+import {
+  releaseTaskDelivery,
+  TaskStore,
+  WorkerManager,
+  WorktreeManager,
+} from "../../core/harness/src/index.ts";
 
 interface PiToolDef {
   name: string;
@@ -41,9 +47,14 @@ function createRuntime() {
 async function callHub(endpoint: string, body: unknown): Promise<Record<string, unknown> | null> {
   const baseUrl = process.env.AUTODEV_HUB_INTERNAL_URL;
   if (!baseUrl) return null;
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  const token = process.env.AUTODEV_HUB_INTERNAL_TOKEN;
+  if (token) {
+    headers["x-autodev-token"] = token;
+  }
   const res = await fetch(`${baseUrl.replace(/\/+$/, "")}${endpoint}`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers,
     body: JSON.stringify(body),
   });
   if (!res.ok) {
@@ -124,12 +135,20 @@ export default function orchestratorExtension(pi: PiExtensionAPI): void {
       required: ["taskId", "toState", "reason"],
     },
     async execute(_id, params) {
+      const taskId = String(params.taskId);
+      const toState = params.toState as TaskState;
       const manifest = runtime.store.transitionTask(
-        String(params.taskId),
-        params.toState as TaskState,
+        taskId,
+        toState,
         String(params.reason),
         "leader",
       );
+      if (toState === "CANCELLED") {
+        const cleaned = await callHub("/internal/task/cleanup-worktrees", { taskId });
+        if (!cleaned) {
+          runtime.worktrees.cleanupTaskWorktrees(taskId);
+        }
+      }
       return jsonText(manifest);
     },
   });
@@ -240,7 +259,11 @@ export default function orchestratorExtension(pi: PiExtensionAPI): void {
       if (hubReply) return jsonText(hubReply);
 
       if (payload.mode === "async") {
-        return jsonText(runtime.workers.dispatchAsync(payload));
+        const ack = runtime.workers.dispatchAsync(payload);
+        return jsonText({
+          ...ack,
+          note: "Running in solo mode without LeaderHub: Leader will not be auto-woken on completion; call inspect_worker(runId) to check status or prefer mode='sync'.",
+        });
       }
       return jsonText(await runtime.workers.dispatch(payload));
     },
@@ -415,6 +438,46 @@ export default function orchestratorExtension(pi: PiExtensionAPI): void {
         q.escalatedDecisionId = decision.id;
       });
       return jsonText({ ok: true, decision, suspendedLiveWorker: false });
+    },
+  });
+
+  pi.registerTool({
+    name: "release_delivery",
+    label: "Release Verified Delivery",
+    description:
+      "Execute the final release step for a READY_TO_RELEASE task: merges the verified autodev/<TASK_ID> commit into baseBranch (or keeps branch in pr_only mode), cleans up temporary task worktrees, and transitions the task to COMPLETED.",
+    parameters: {
+      type: "object",
+      properties: {
+        taskId: { type: "string", description: "Task ID in READY_TO_RELEASE state" },
+        confirmedByHuman: {
+          type: "boolean",
+          description: "Set true once human has approved release when releaseGate is human_approval",
+        },
+        cleanupWorktrees: {
+          type: "boolean",
+          description: "Remove temporary Dev/QA git worktrees after release (default: true)",
+        },
+        releaseGateOverride: {
+          type: "string",
+          enum: ["human_approval", "pr_only", "auto_merge"],
+          description: "Optional override of configured releaseGate policy",
+        },
+      },
+      required: ["taskId"],
+    },
+    async execute(_id, params) {
+      const payload = {
+        taskId: String(params.taskId),
+        confirmedByHuman: params.confirmedByHuman === true,
+        cleanupWorktrees: params.cleanupWorktrees !== false,
+        releaseGateOverride: params.releaseGateOverride as ReleaseGateMode | undefined,
+      };
+      const hubReply = await callHub("/internal/task/release", payload);
+      if (hubReply) return jsonText(hubReply);
+      return jsonText(
+        releaseTaskDelivery(runtime.store, runtime.worktrees, runtime.config, payload),
+      );
     },
   });
 

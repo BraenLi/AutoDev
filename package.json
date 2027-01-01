@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Multi-agent autonomous R&D system powered by Pi CLI with root-level autonomous agent cells and layered isolation",
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.18.0"
   },
   "workspaces": [
     "core/*"

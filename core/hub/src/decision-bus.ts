@@ -25,7 +25,7 @@ export function makeThreadKey(
 
 export class DecisionBus {
   private pending = new Map<string, PendingEntry>();
-  private threadIndex = new Map<string, string>();
+  private threadIndex = new Map<string, string[]>();
   private store: TaskStore;
 
   constructor(store: TaskStore) {
@@ -56,6 +56,25 @@ export class DecisionBus {
     }));
   }
 
+  private addToThreadIndex(threadKey: string, decisionId: string): void {
+    const queue = this.threadIndex.get(threadKey) ?? [];
+    if (!queue.includes(decisionId)) {
+      queue.push(decisionId);
+      this.threadIndex.set(threadKey, queue);
+    }
+  }
+
+  private removeFromThreadIndex(threadKey: string, decisionId: string): void {
+    const queue = this.threadIndex.get(threadKey);
+    if (!queue) return;
+    const next = queue.filter((id) => id !== decisionId);
+    if (next.length === 0) {
+      this.threadIndex.delete(threadKey);
+    } else {
+      this.threadIndex.set(threadKey, next);
+    }
+  }
+
   registerPending(
     record: DecisionRecord,
     outbound?: OutboundMessage,
@@ -68,7 +87,7 @@ export class DecisionBus {
         : undefined);
     this.pending.set(record.id, { record, outbound, threadKey: resolvedKey });
     if (resolvedKey) {
-      this.threadIndex.set(resolvedKey, record.id);
+      this.addToThreadIndex(resolvedKey, record.id);
     }
   }
 
@@ -83,7 +102,7 @@ export class DecisionBus {
     return new Promise<DecisionResolution>((resolve, reject) => {
       this.pending.set(record.id, { record, outbound, threadKey: resolvedKey, resolve, reject });
       if (resolvedKey) {
-        this.threadIndex.set(resolvedKey, record.id);
+        this.addToThreadIndex(resolvedKey, record.id);
       }
     });
   }
@@ -95,10 +114,12 @@ export class DecisionBus {
   ): DecisionRecord | null {
     const exactKey = makeThreadKey(channel, chatId, threadId);
     if (exactKey) {
-      const id = this.threadIndex.get(exactKey);
-      if (id) {
-        const entry = this.pending.get(id);
-        if (entry) return entry.record;
+      const queue = this.threadIndex.get(exactKey);
+      if (queue) {
+        for (const id of queue) {
+          const entry = this.pending.get(id);
+          if (entry) return entry.record;
+        }
       }
     }
     return null;
@@ -133,8 +154,8 @@ export class DecisionBus {
       resolution.comment,
     );
 
-    if (entry.threadKey && this.threadIndex.get(entry.threadKey) === resolution.decisionId) {
-      this.threadIndex.delete(entry.threadKey);
+    if (entry.threadKey) {
+      this.removeFromThreadIndex(entry.threadKey, resolution.decisionId);
     }
     this.pending.delete(resolution.decisionId);
 

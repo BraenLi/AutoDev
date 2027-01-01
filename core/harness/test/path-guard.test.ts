@@ -2,13 +2,16 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, it } from "node:test";
+import { after, describe, it } from "node:test";
 import { DEFAULT_AUTODEV_CONFIG } from "../../contracts/src/index.ts";
 import { evaluateToolCall, type PathGuardPolicy } from "../src/extensions/path-guard.ts";
 import { buildCellEvolutionAllowlist, buildCellImmutablePaths } from "../src/worker-manager.ts";
 
 describe("PathGuard Scheme C layered cell isolation (mutable evolution vs immutable charter/core)", () => {
   const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "autodev-cell-guard-"));
+  after(() => {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+  });
   const pmDir = path.join(tmpRepo, "runtime/tasks/T1/artifacts/pm");
   const devDir = path.join(tmpRepo, "runtime/tasks/T1/artifacts/dev");
   const qaDir = path.join(tmpRepo, "runtime/tasks/T1/artifacts/qa");
@@ -139,6 +142,18 @@ describe("PathGuard Scheme C layered cell isolation (mutable evolution vs immuta
       evaluateToolCall("bash", { command: "echo relax >> Dev/.pi/AGENTS.md" }, policy).block,
       true,
     );
+    // Regression: dot-prefixed .pi control plane & sibling/readonly paths via bash
+    assert.equal(evaluateToolCall("bash", { command: "rm -rf .pi" }, policy).block, true);
+    assert.equal(evaluateToolCall("bash", { command: "mv .pi /tmp/stolen" }, policy).block, true);
+    assert.equal(
+      evaluateToolCall("bash", { command: "rm -rf PM/memory/domain.md" }, policy).block,
+      true,
+    );
+    assert.equal(
+      evaluateToolCall("bash", { command: `echo cheat > ${path.join(pmDir, "PRD.md")}` }, policy)
+        .block,
+      true,
+    );
     assert.equal(evaluateToolCall("bash", { command: "git push --force origin main" }, policy).block, true);
   });
 
@@ -173,6 +188,31 @@ describe("PathGuard Scheme C layered cell isolation (mutable evolution vs immuta
       true,
     );
     assert.equal(evaluateToolCall("bash", { command: "git commit -am cheat" }, policy).block, true);
+    assert.equal(
+      evaluateToolCall("bash", { command: "echo hacked > product/index.ts" }, policy).block,
+      true,
+    );
+    assert.equal(evaluateToolCall("bash", { command: "rm product/index.ts" }, policy).block, true);
+    assert.equal(
+      evaluateToolCall(
+        "bash",
+        { command: `node -e "require('fs').writeFileSync('product/index.ts', 'x')"` },
+        policy,
+      ).block,
+      true,
+    );
     assert.equal(evaluateToolCall("bash", { command: "node --test product/test.js" }, policy).block, false);
+    assert.equal(
+      evaluateToolCall("bash", { command: "node --test product/test.js 2>&1" }, policy).block,
+      false,
+    );
+    assert.equal(
+      evaluateToolCall(
+        "bash",
+        { command: `node --test product/test.js > ${path.join(qaSandbox, "out.log")}` },
+        policy,
+      ).block,
+      false,
+    );
   });
 });

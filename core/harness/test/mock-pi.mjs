@@ -99,6 +99,18 @@ function handleDev(workOrder) {
       ? `${note}export function add(a, b) { return a - b; }\n`
       : `${note}export function add(a, b) { return a + b; }\n`;
 
+  // Persist argv/session metadata for test verification of --continue & sessionDir
+  fs.writeFileSync(
+    path.join(outDir, `run-meta-r${workOrder.reworkRound}.json`),
+    JSON.stringify({
+      runId,
+      sessionDir: process.env.AUTODEV_SESSION_DIR ?? "",
+      hasContinueFlag: process.argv.includes("--continue"),
+      continueEnv: process.env.AUTODEV_CONTINUE_SESSION ?? "",
+    }),
+    "utf8",
+  );
+
   const productDir = path.join(cwd, "product");
   fs.mkdirSync(productDir, { recursive: true });
   fs.writeFileSync(path.join(productDir, "calc.mjs"), code, "utf8");
@@ -221,6 +233,10 @@ rl.on("line", (line) => {
 
   if (cmd.type === "prompt" || cmd.type === "follow_up") {
     emit({ id: cmd.id, type: "response", success: true });
+    if (typeof cmd.message === "string" && cmd.message.includes("CRASH_LEADER_NOW")) {
+      setTimeout(() => process.exit(1), 20);
+      return;
+    }
     emit({ type: "agent_start" });
     emit({ type: "turn_start" });
     emit({ type: "tool_execution_start", toolName: "write" });

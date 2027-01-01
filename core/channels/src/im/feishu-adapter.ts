@@ -10,16 +10,61 @@ import type { ChannelAdapter, ChannelCallbacks } from "./channel-adapter.ts";
 
 export interface FeishuEventParseResult {
   challenge?: string;
+  eventId?: string;
   ignored?: string;
   inbound?: InboundMessage;
   unauthorized?: string;
 }
 
 export interface FeishuCardActionParseResult {
+  challenge?: string;
+  eventId?: string;
   resolution?: DecisionResolution;
   updatedCard?: Record<string, unknown>;
+  responseBody?: Record<string, unknown>;
   unauthorized?: string;
   ignored?: string;
+}
+
+const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024;
+const EVENT_DEDUPE_TTL_MS = 10 * 60 * 1000;
+const EVENT_DEDUPE_MAX_ENTRIES = 5_000;
+
+export function decryptFeishuPayload(
+  encryptedBase64: string,
+  encryptKey: string,
+): Record<string, unknown> {
+  const key = crypto.createHash("sha256").update(encryptKey, "utf8").digest();
+  const buf = Buffer.from(encryptedBase64, "base64");
+  if (buf.length <= 16) {
+    throw new Error("Encrypted Feishu payload is too short");
+  }
+  const iv = buf.subarray(0, 16);
+  const ciphertext = buf.subarray(16);
+  const decipher = crypto.createDecipheriv("aes-256-cbc", key, iv);
+  const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+  return JSON.parse(decrypted) as Record<string, unknown>;
+}
+
+export function verifyFeishuSignature(
+  headers: http.IncomingHttpHeaders,
+  rawBody: string,
+  encryptKey: string,
+): boolean {
+  const timestamp = String(headers["x-lark-request-timestamp"] ?? "");
+  const nonce = String(headers["x-lark-request-nonce"] ?? "");
+  const signature = String(headers["x-lark-signature"] ?? "");
+  if (!timestamp || !nonce || !signature) return false;
+
+  const expected = crypto
+    .createHash("sha256")
+    .update(timestamp + nonce + encryptKey + rawBody, "utf8")
+    .digest("hex");
+
+  const sigBuf = Buffer.from(signature, "utf8");
+  const expBuf = Buffer.from(expected, "utf8");
+  if (sigBuf.length !== expBuf.length) return false;
+  return crypto.timingSafeEqual(sigBuf, expBuf);
 }
 
 export function buildFeishuInteractiveCard(msg: OutboundMessage): Record<string, unknown> {
@@ -75,8 +120,14 @@ export function buildFeishuInteractiveCard(msg: OutboundMessage): Record<string,
 
 export function parseFeishuWebhookEvent(
   payload: Record<string, unknown>,
-  config: Pick<FeishuChannelConfig, "verificationToken" | "allowedChatIds" | "allowedOpenIds">,
+  config: Pick<FeishuChannelConfig, "verificationToken" | "allowedChatIds" | "allowedOpenIds"> & {
+    encryptKey?: string;
+  },
 ): FeishuEventParseResult {
+  if (!config.verificationToken && !config.encryptKey) {
+    return { unauthorized: "Feishu verificationToken or encryptKey must be configured" };
+  }
+
   if (payload.type === "url_verification" && typeof payload.challenge === "string") {
     if (config.verificationToken && payload.token !== config.verificationToken) {
       return { unauthorized: "Invalid Feishu verification token" };
@@ -90,9 +141,10 @@ export function parseFeishuWebhookEvent(
     return { unauthorized: "Invalid Feishu event token" };
   }
 
+  const eventId = header.event_id ? String(header.event_id) : undefined;
   const eventType = String(header.event_type ?? "");
   if (eventType !== "im.message.receive_v1") {
-    return { ignored: `Unsupported event_type: ${eventType}` };
+    return { eventId, ignored: `Unsupported event_type: ${eventType}` };
   }
 
   const event = (payload.event ?? {}) as Record<string, unknown>;
@@ -107,10 +159,10 @@ export function parseFeishuWebhookEvent(
   const threadId = String(message.root_id || message.thread_id || messageId);
 
   if (config.allowedChatIds.length > 0 && !config.allowedChatIds.includes(chatId)) {
-    return { unauthorized: `Chat ${chatId} is not in allowedChatIds` };
+    return { eventId, unauthorized: `Chat ${chatId} is not in allowedChatIds` };
   }
   if (config.allowedOpenIds.length > 0 && !config.allowedOpenIds.includes(senderOpenId)) {
-    return { unauthorized: `User ${senderOpenId} is not in allowedOpenIds` };
+    return { eventId, unauthorized: `User ${senderOpenId} is not in allowedOpenIds` };
   }
 
   let text = "";
@@ -125,10 +177,11 @@ export function parseFeishuWebhookEvent(
   // Strip Feishu @_user_N mention placeholders
   text = text.replace(/@_user_\d+\s*/g, "").trim();
   if (!text) {
-    return { ignored: "Empty message text after stripping mentions" };
+    return { eventId, ignored: "Empty message text after stripping mentions" };
   }
 
   return {
+    eventId,
     inbound: {
       id: messageId,
       channel: "feishu",
@@ -144,22 +197,43 @@ export function parseFeishuWebhookEvent(
 
 export function parseFeishuCardAction(
   payload: Record<string, unknown>,
-  config: Pick<FeishuChannelConfig, "verificationToken" | "allowedOpenIds">,
+  config: Pick<FeishuChannelConfig, "verificationToken" | "allowedOpenIds"> & {
+    encryptKey?: string;
+  },
 ): FeishuCardActionParseResult {
-  const token = String(payload.token ?? "");
+  if (!config.verificationToken && !config.encryptKey) {
+    return { unauthorized: "Feishu verificationToken or encryptKey must be configured" };
+  }
+
+  if (payload.type === "url_verification" && typeof payload.challenge === "string") {
+    if (config.verificationToken && payload.token !== config.verificationToken) {
+      return { unauthorized: "Invalid Feishu card url_verification token" };
+    }
+    return { challenge: payload.challenge };
+  }
+
+  const isV2 = payload.schema === "2.0" || Boolean(payload.header && payload.event);
+  const header = (payload.header ?? {}) as Record<string, unknown>;
+  const event = (payload.event ?? {}) as Record<string, unknown>;
+  const eventId = header.event_id ? String(header.event_id) : undefined;
+
+  const token = String(isV2 ? header.token ?? payload.token ?? "" : payload.token ?? "");
   if (config.verificationToken && token !== config.verificationToken) {
-    return { unauthorized: "Invalid Feishu card callback token" };
+    return { eventId, unauthorized: "Invalid Feishu card callback token" };
   }
 
-  const openId = String(payload.open_id ?? (payload.operator as Record<string, unknown>)?.open_id ?? "unknown");
+  const openId = isV2
+    ? String((event.operator as Record<string, unknown>)?.open_id ?? "unknown")
+    : String(payload.open_id ?? (payload.operator as Record<string, unknown>)?.open_id ?? "unknown");
+
   if (config.allowedOpenIds.length > 0 && !config.allowedOpenIds.includes(openId)) {
-    return { unauthorized: `User ${openId} is not allowed to approve cards` };
+    return { eventId, unauthorized: `User ${openId} is not allowed to approve cards` };
   }
 
-  const action = (payload.action ?? {}) as Record<string, unknown>;
+  const action = (isV2 ? event.action ?? {} : payload.action ?? {}) as Record<string, unknown>;
   const value = (action.value ?? {}) as Record<string, unknown>;
   if (value.action !== "resolve_decision" || !value.decisionId || !value.selectedOption) {
-    return { ignored: "Not an AutoDev decision card action" };
+    return { eventId, ignored: "Not an AutoDev decision card action" };
   }
 
   const decisionId = String(value.decisionId);
@@ -187,7 +261,14 @@ export function parseFeishuCardAction(
     ],
   };
 
-  return { resolution, updatedCard };
+  const responseBody = isV2
+    ? {
+        toast: { type: "success", content: `已确认：${selectedOption}` },
+        card: { type: "raw", data: updatedCard },
+      }
+    : updatedCard;
+
+  return { eventId, resolution, updatedCard, responseBody };
 }
 
 export class FeishuAdapter implements ChannelAdapter {
@@ -197,9 +278,40 @@ export class FeishuAdapter implements ChannelAdapter {
   private callbacks: ChannelCallbacks | null = null;
   private tenantToken = "";
   private tenantTokenExpiresAt = 0;
+  private seenEventIds = new Map<string, number>();
 
   constructor(config: FeishuChannelConfig) {
     this.config = config;
+  }
+
+  getListeningPort(): number | null {
+    const addr = this.server?.address();
+    return typeof addr === "object" && addr ? addr.port : null;
+  }
+
+  private isDuplicateEvent(eventId?: string): boolean {
+    if (!eventId) return false;
+    const now = Date.now();
+    // Prune expired entries when cache grows
+    if (this.seenEventIds.size >= EVENT_DEDUPE_MAX_ENTRIES) {
+      for (const [id, ts] of this.seenEventIds.entries()) {
+        if (now - ts > EVENT_DEDUPE_TTL_MS) {
+          this.seenEventIds.delete(id);
+        }
+      }
+      while (this.seenEventIds.size >= EVENT_DEDUPE_MAX_ENTRIES) {
+        const oldest = this.seenEventIds.keys().next().value;
+        if (!oldest) break;
+        this.seenEventIds.delete(oldest);
+      }
+    }
+
+    const prev = this.seenEventIds.get(eventId);
+    if (prev !== undefined && now - prev <= EVENT_DEDUPE_TTL_MS) {
+      return true;
+    }
+    this.seenEventIds.set(eventId, now);
+    return false;
   }
 
   async start(callbacks: ChannelCallbacks): Promise<void> {
@@ -208,9 +320,10 @@ export class FeishuAdapter implements ChannelAdapter {
       void this.handleHttp(req, res);
     });
 
+    const bindHost = this.config.bindHost ?? "0.0.0.0";
     await new Promise<void>((resolve, reject) => {
       this.server!.once("error", reject);
-      this.server!.listen(this.config.webhookPort, "0.0.0.0", () => resolve());
+      this.server!.listen(this.config.webhookPort, bindHost, () => resolve());
     });
   }
 
@@ -221,22 +334,53 @@ export class FeishuAdapter implements ChannelAdapter {
     }
 
     const chunks: Buffer[] = [];
+    let totalBytes = 0;
     for await (const chunk of req) {
-      chunks.push(Buffer.from(chunk));
+      const buf = Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > MAX_WEBHOOK_BODY_BYTES) {
+        res.writeHead(413, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "Payload Too Large" }));
+        return;
+      }
+      chunks.push(buf);
     }
 
+    const rawBody = Buffer.concat(chunks).toString("utf8");
     let payload: Record<string, unknown>;
     try {
-      payload = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as Record<
-        string,
-        unknown
-      >;
+      payload = JSON.parse(rawBody || "{}") as Record<string, unknown>;
     } catch {
       res.writeHead(400).end("Invalid JSON");
       return;
     }
 
-    if (req.url === this.config.webhookPath) {
+    // If encryptKey is configured, verify signature when present and decrypt encrypted payloads
+    if (this.config.encryptKey) {
+      const hasSigHeaders = Boolean(
+        req.headers["x-lark-signature"] ||
+          req.headers["x-lark-request-timestamp"] ||
+          req.headers["x-lark-request-nonce"],
+      );
+      if (hasSigHeaders && !verifyFeishuSignature(req.headers, rawBody, this.config.encryptKey)) {
+        res.writeHead(403, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "Invalid Feishu request signature" }));
+        return;
+      }
+      if (typeof payload.encrypt === "string") {
+        try {
+          payload = decryptFeishuPayload(payload.encrypt, this.config.encryptKey);
+        } catch (err) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: `Failed to decrypt Feishu payload: ${(err as Error).message}` }));
+          return;
+        }
+      }
+    }
+
+    const pathname = new URL(req.url ?? "/", "http://localhost").pathname;
+
+    if (pathname === this.config.webhookPath) {
       const parsed = parseFeishuWebhookEvent(payload, this.config);
       if (parsed.unauthorized) {
         res.writeHead(403, { "content-type": "application/json" });
@@ -248,6 +392,11 @@ export class FeishuAdapter implements ChannelAdapter {
         res.end(JSON.stringify({ challenge: parsed.challenge }));
         return;
       }
+      if (parsed.eventId && this.isDuplicateEvent(parsed.eventId)) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, duplicate: true }));
+        return;
+      }
       if (parsed.inbound && this.callbacks) {
         void this.callbacks.onInbound(parsed.inbound);
       }
@@ -256,18 +405,28 @@ export class FeishuAdapter implements ChannelAdapter {
       return;
     }
 
-    if (req.url === this.config.cardCallbackPath) {
+    if (pathname === this.config.cardCallbackPath) {
       const parsed = parseFeishuCardAction(payload, this.config);
       if (parsed.unauthorized) {
         res.writeHead(403, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: parsed.unauthorized }));
         return;
       }
+      if (parsed.challenge) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ challenge: parsed.challenge }));
+        return;
+      }
+      if (parsed.eventId && this.isDuplicateEvent(parsed.eventId)) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, duplicate: true }));
+        return;
+      }
       if (parsed.resolution && this.callbacks) {
         await this.callbacks.onDecisionResolution(parsed.resolution);
       }
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify(parsed.updatedCard ?? { ok: true }));
+      res.end(JSON.stringify(parsed.responseBody ?? parsed.updatedCard ?? { ok: true }));
       return;
     }
 

@@ -1,11 +1,10 @@
-import fs from "node:fs";
 import path from "node:path";
 import {
   loadAutoDevConfig,
   type WorkerQuestionCategory,
   type WorkerRole,
 } from "../../../contracts/src/index.ts";
-import { TaskStore } from "../state-machine.ts";
+import { TaskStore, writeFileAtomic } from "../state-machine.ts";
 
 export interface AskLeaderInput {
   question: string;
@@ -33,6 +32,7 @@ export interface WorkerCommEnv {
   role: WorkerRole;
   sessionDir?: string;
   hubInternalUrl?: string;
+  hubInternalToken?: string;
   maxQuestionsPerRun: number;
   fastPathTimeoutMs: number;
 }
@@ -44,10 +44,9 @@ export function writeSuspensionMarker(
   payload: { questionId: string; decisionId?: string; reason: string; sessionDir?: string },
 ): string {
   const markerPath = path.join(store.getWorkOrdersDir(taskId), `${runId}.suspended.json`);
-  fs.writeFileSync(
+  writeFileAtomic(
     markerPath,
     JSON.stringify({ ...payload, suspendedAt: new Date().toISOString() }, null, 2) + "\n",
-    "utf8",
   );
   return markerPath;
 }
@@ -84,9 +83,13 @@ export async function submitWorkerQuestion(
     hubTransport ??
     (env.hubInternalUrl
       ? async (endpoint: string, body: unknown) => {
+          const headers: Record<string, string> = { "content-type": "application/json" };
+          if (env.hubInternalToken) {
+            headers["x-autodev-token"] = env.hubInternalToken;
+          }
           const res = await fetch(`${env.hubInternalUrl!.replace(/\/+$/, "")}${endpoint}`, {
             method: "POST",
-            headers: { "content-type": "application/json" },
+            headers,
             body: JSON.stringify(body),
           });
           if (!res.ok) {
@@ -191,6 +194,7 @@ export default function workerCommExtension(pi: PiExtensionAPI): void {
     role,
     sessionDir: process.env.AUTODEV_SESSION_DIR,
     hubInternalUrl: process.env.AUTODEV_HUB_INTERNAL_URL,
+    hubInternalToken: process.env.AUTODEV_HUB_INTERNAL_TOKEN,
     maxQuestionsPerRun: Number(
       process.env.AUTODEV_MAX_QUESTIONS_PER_RUN ?? config.workerComm.maxQuestionsPerRun,
     ),
@@ -246,7 +250,9 @@ export default function workerCommExtension(pi: PiExtensionAPI): void {
         },
         questionCount,
       );
-      questionCount += 1;
+      if (response.status !== "limit_exceeded") {
+        questionCount += 1;
+      }
       return {
         content: [{ type: "text", text: JSON.stringify(response, null, 2) }],
         details: response,

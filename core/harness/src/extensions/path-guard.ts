@@ -22,17 +22,140 @@ const DANGEROUS_BASH_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   { pattern: /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+\/(\s|$)/, reason: "Root deletion is forbidden." },
   { pattern: /\bgit\s+push\s+.*(--force|-f)\b/, reason: "Force git push is forbidden." },
   { pattern: /\bgit\s+config\b/, reason: "Modifying git config is forbidden." },
-  { pattern: /\/etc\/passwd|~\/\.ssh|\.env\b/, reason: "Accessing sensitive credential/system files is forbidden." },
+  { pattern: /\/etc\/passwd|~\/\.ssh|(?:^|[\s/'"`(=:;&|])\.env(?:$|[\s/'"`):;&|.])/, reason: "Accessing sensitive credential/system files is forbidden." },
   {
-    pattern: /(>\s*\S*(AGENTS\.md|settings\.json)|\b(rm|mv|cp|sed\s+-i|tee)\b[^;&|]*(AGENTS\.md|settings\.json))/,
+    pattern: /(>>?\s*\S*(AGENTS\.md|settings\.json)|\b(rm|mv|cp|sed\s+-i|perl\s+-pi|tee|touch|truncate|dd|ln|chmod|chown)\b[^;&|]*(AGENTS\.md|settings\.json))/,
     reason: "Mutating immutable cell charter (AGENTS.md / settings.json) via bash is forbidden; submit a proposal instead.",
   },
 ];
 
 const QA_MUTATING_BASH_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
-  { pattern: /\bgit\s+(commit|checkout|reset|revert|cherry-pick|apply|am|merge|rebase)\b/, reason: "QA agent cannot mutate git repository state." },
-  { pattern: /\b(sed\s+-i|perl\s+-pi|tee\b)/, reason: "In-place shell file mutation is blocked for QA agent; write artifacts via write tool." },
+  {
+    pattern: /\bgit\s+(commit|checkout|reset|revert|cherry-pick|apply|am|merge|rebase|clean|stash|rm|mv|add|switch|restore|tag)\b/,
+    reason: "QA agent cannot mutate git repository state.",
+  },
+  {
+    pattern: /\b(sed\s+-i|perl\s+-pi|tee|truncate|dd|chmod|chown)\b/,
+    reason: "In-place shell file mutation is blocked for QA agent; write artifacts via write tool.",
+  },
+  {
+    pattern: /\b(node|python3?|ruby|php)\s+-(e|c|r)\b[^;&|]*(writeFile|appendFile|rmSync|unlink|renameSync|mkdirSync|open\s*\([^)]*['"][wa])/,
+    reason: "QA agent cannot mutate files via inline script interpreters.",
+  },
 ];
+
+const MUTATING_SHELL_VERB_RE =
+  /\b(rm|mv|cp|sed\s+-i|perl\s+-pi|tee|touch|truncate|dd|ln|chmod|chown|install)\b/;
+const INLINE_WRITE_RE =
+  /\b(node|python3?|ruby|php|sh|bash|zsh)\s+-(e|c|r)\b/;
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function buildPathTokenPattern(pathToken: string): string {
+  const escaped = escapeRegex(pathToken.replace(/\\/g, "/").replace(/\/+$/, ""));
+  return `(?:^|[\\s/'"\`(=:;&|])${escaped}(?:$|[\\s/'"\`):;&|])`;
+}
+
+function commandMutatesPathToken(command: string, pathToken: string): boolean {
+  const cleanToken = pathToken.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!cleanToken) return false;
+  const escaped = escapeRegex(cleanToken);
+
+  // Redirection into the protected path (handles dot-prefixed paths like .pi)
+  const redirectRe = new RegExp(`>>?\\s*['"]?\\S*${escaped}(?:$|[\\s/'"\`):;&|])`);
+  if (redirectRe.test(command)) return true;
+
+  // Mutating shell verb or inline interpreter referencing the protected path
+  const tokenRe = new RegExp(buildPathTokenPattern(cleanToken));
+  if (!tokenRe.test(command)) return false;
+
+  const segments = command.split(/[;&|\n]+/);
+  for (const seg of segments) {
+    if (!tokenRe.test(seg)) continue;
+    if (MUTATING_SHELL_VERB_RE.test(seg) || INLINE_WRITE_RE.test(seg)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function collectBashProtectedTokens(paths: string[], repoRoot: string, cwd: string): string[] {
+  const tokens = new Set<string>();
+  const canonicalRoot = canonicalizePath(repoRoot, repoRoot);
+  const canonicalCwd = canonicalizePath(cwd, cwd);
+
+  for (const p of paths) {
+    const clean = p.replace(/\\/g, "/").replace(/\/+$/, "");
+    if (!clean) continue;
+    if (!path.isAbsolute(p)) {
+      tokens.add(clean);
+      continue;
+    }
+    const canonical = canonicalizePath(p, repoRoot);
+    tokens.add(canonical);
+    const relFromRoot = path.relative(canonicalRoot, canonical).replace(/\\/g, "/");
+    if (relFromRoot && !relFromRoot.startsWith("..") && !path.isAbsolute(relFromRoot)) {
+      tokens.add(relFromRoot);
+    }
+    const relFromCwd = path.relative(canonicalCwd, canonical).replace(/\\/g, "/");
+    if (relFromCwd && !relFromCwd.startsWith("..") && !path.isAbsolute(relFromCwd)) {
+      tokens.add(relFromCwd);
+    }
+  }
+  return Array.from(tokens);
+}
+
+function hasDisallowedQaRedirection(command: string, policy: PathGuardPolicy): string | null {
+  // Ignore fd duplication like 2>&1 and harmless /dev/null redirections
+  const stripped = command
+    .replace(/\b\d*>&\d+\b/g, "")
+    .replace(/\b[012&]?>>?\s*\/dev\/null\b/g, "");
+
+  const redirectRegex = />>?\s*(['"]?)([^\s;&|'"<>]+)\1/g;
+  let match: RegExpExecArray | null;
+  while ((match = redirectRegex.exec(stripped)) !== null) {
+    const target = match[2];
+    const canonical = canonicalizePath(target, policy.cwd);
+    const allowed =
+      canonical.startsWith("/tmp/") ||
+      canonical.startsWith("/private/tmp/") ||
+      policy.writeAllowlist.some((dir) =>
+        isInsideDir(canonical, canonicalizePath(dir, policy.cwd)),
+      );
+    if (!allowed) {
+      return target;
+    }
+  }
+  return null;
+}
+
+function hasDisallowedQaFileMutation(command: string, policy: PathGuardPolicy): string | null {
+  const segments = command.split(/[;&|\n]+/);
+  for (const seg of segments) {
+    const trimmed = seg.trim();
+    const match = trimmed.match(/^(?:env\s+)?(?:\/[\w/.-]*\/)?(rm|mv|cp|touch|ln)\s+(.+)$/);
+    if (!match) continue;
+    const args = match[2].split(/\s+/).filter((tok) => tok && !tok.startsWith("-"));
+    const targetArgs = match[1] === "rm" || match[1] === "touch" ? args : args.slice(-1);
+    for (const rawArg of targetArgs) {
+      const cleaned = rawArg.replace(/^['"]|['"]$/g, "");
+      if (!cleaned) continue;
+      const canonical = canonicalizePath(cleaned, policy.cwd);
+      const allowed =
+        canonical.startsWith("/tmp/") ||
+        canonical.startsWith("/private/tmp/") ||
+        policy.writeAllowlist.some((dir) =>
+          isInsideDir(canonical, canonicalizePath(dir, policy.cwd)),
+        );
+      if (!allowed) {
+        return `${match[1]} ${cleaned}`;
+      }
+    }
+  }
+  return null;
+}
 
 function canonicalizePath(targetPath: string, baseDir: string): string {
   const abs = path.isAbsolute(targetPath) ? targetPath : path.resolve(baseDir, targetPath);
@@ -169,18 +292,62 @@ export function evaluateToolCall(
           return { block: true, reason: `PathGuard (qa): ${rule.reason}` };
         }
       }
+
+      const badRedir = hasDisallowedQaRedirection(command, policy);
+      if (badRedir) {
+        return {
+          block: true,
+          reason: `PathGuard (qa): shell redirection to "${badRedir}" is outside QA writable directories.`,
+        };
+      }
+
+      const badFileOp = hasDisallowedQaFileMutation(command, policy);
+      if (badFileOp) {
+        return {
+          block: true,
+          reason: `PathGuard (qa): mutating shell operation "${badFileOp}" is forbidden outside QA sandbox.`,
+        };
+      }
     }
 
     for (const protectedPath of policy.protectedControlPlanePaths) {
-      const escaped = protectedPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const writeToProtected = new RegExp(
-        `(>\\s*\\S*${escaped}\\b|\\b(rm|mv|cp|sed\\s+-i|tee)\\b[^;&|]*\\b${escaped}\\b)`,
-      );
-      if (writeToProtected.test(command)) {
+      if (commandMutatesPathToken(command, protectedPath)) {
         return {
           block: true,
           reason: `PathGuard (${policy.role}): bash command attempts to mutate protected control-plane path "${protectedPath}".`,
         };
+      }
+    }
+
+    if (policy.immutablePaths && policy.immutablePaths.length > 0) {
+      const immutableTokens = collectBashProtectedTokens(
+        policy.immutablePaths,
+        policy.repoRoot,
+        policy.cwd,
+      );
+      for (const token of immutableTokens) {
+        if (commandMutatesPathToken(command, token)) {
+          return {
+            block: true,
+            reason: `PathGuard (${policy.role}): bash command attempts to mutate immutable cell path "${token}".`,
+          };
+        }
+      }
+    }
+
+    if (policy.readonlyPaths && policy.readonlyPaths.length > 0) {
+      const readonlyTokens = collectBashProtectedTokens(
+        policy.readonlyPaths,
+        policy.repoRoot,
+        policy.cwd,
+      );
+      for (const token of readonlyTokens) {
+        if (commandMutatesPathToken(command, token)) {
+          return {
+            block: true,
+            reason: `PathGuard (${policy.role}): bash command attempts to mutate read-only path "${token}".`,
+          };
+        }
       }
     }
 

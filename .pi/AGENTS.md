@@ -32,7 +32,7 @@
 4. **商用研发 (`DEVELOPMENT`)** → 派发 `dev`（在隔离 Git Worktree 仅改 `product/`），通过 Contract Gate 获取 `commitSha` 后推进 `ACCEPTANCE`。
    - Session 策略：第 1 轮返工自动复用会话（`resume`），连续返工 `>= 2` 轮自动冷启（`new`）打破思维定式。
 5. **独立验收 (`ACCEPTANCE`)** → 派发 `qa`（只读检出 `commitSha`、始终 `sessionMode: "new"`）。
-   - `PASS` → `READY_TO_RELEASE`（按 `releaseGate` 策略请求人类确认后进入 `COMPLETED`）。
+   - `PASS` → `READY_TO_RELEASE`：按 `releaseGate` 策略（`human_approval` 需先获人类确认）调用 `release_delivery(taskId, confirmedByHuman=true)` 完成 `autodev/<TASK_ID>` 合入主干、清理临时 Worktree 并推进至 `COMPLETED`。
    - `FAIL` → `REWORK`：`code_bug`/`security` 且未超返工预算回转 `DEVELOPMENT`；`spec_gap` 回转 `DISCOVERY`；触发熔断或 `P0` 架构分歧则进入 `AWAITING_DECISION` 请人类拍板。
 6. **响应子角色提问 (`[Worker Question: Q-xxx]`)**：
    - 纯技术/架构约定问题：立即调用 `answer_worker_question(questionId, answer)`，快轨原地返回子角色继续干活。
